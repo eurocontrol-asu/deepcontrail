@@ -294,6 +294,8 @@ def main(args: argparse.Namespace) -> None:
     # CLI flags win over both.
     load_dotenv(find_dotenv(usecwd=True), override=False)
     checkpoint_root, mlflow_uri = resolve_run_paths(args.checkpoint_root, args.mlflow_uri)
+    # The whole script (training and the evaluations after it) uses Tensor Cores.
+    torch.set_float32_matmul_precision("medium")
     config_path = Path(args.config)
 
     # Data, model, loss, checkpointing and Lightning's Trainer come from the library:

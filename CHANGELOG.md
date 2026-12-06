@@ -11,6 +11,9 @@ All notable changes to DeepContrail are listed here. The format follows
 - Validation during training no longer keeps every batch's predictions and masks until the end
   of the epoch (two int64 copies of each map, 16 bytes per pixel): it adds up pixel counts, so its
   memory no longer grows with the validation set. `val_dice` and `val_iou` are unchanged.
+- `prepare_training()`, and so `train()`, no longer sets PyTorch's float32 matmul precision for
+  the rest of the process: `TrainingRun.fit()` trains at `"medium"` and then restores the
+  caller's setting, even if training fails. The training script still runs at `"medium"`.
 
 ## [0.3.1] - 2026-11-23
 

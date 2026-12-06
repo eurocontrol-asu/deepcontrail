@@ -97,8 +97,18 @@ class TrainingRun:
     seed: int
 
     def fit(self) -> None:
-        """Train with Lightning's ``Trainer.fit``."""
-        self.trainer.fit(self.module, self.train_loader, self.val_loader)
+        """Train with Lightning's ``Trainer.fit``.
+
+        Float32 matrix products run at ``"medium"`` precision during training (Tensor Cores);
+        the caller's ``torch.get_float32_matmul_precision()`` is restored afterwards, even if
+        training fails.
+        """
+        before = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision("medium")
+        try:
+            self.trainer.fit(self.module, self.train_loader, self.val_loader)
+        finally:
+            torch.set_float32_matmul_precision(before)
 
     @property
     def best_checkpoint(self) -> Path | None:
@@ -251,7 +261,6 @@ def prepare_training(
         # Record the logger actually used, so a logged or printed config tells the truth.
         training_cfg = training_cfg.model_copy(update={"logger": logger})
     pl.seed_everything(seed, workers=True)
-    torch.set_float32_matmul_precision("medium")
 
     train_loader, val_loader = build_dataloaders(train_data_cfg, val_data_cfg)
     # Masks stay at the dataset's native resolution; the module resizes its output
