@@ -200,6 +200,75 @@ def test_train_metrics_reset_between_epochs(monkeypatch) -> None:
     assert logged["train_dice"] == pytest.approx(1.0), "each epoch starts from zero counts"
 
 
+def _val_epoch(module: SegmentationModule, batches, monkeypatch) -> dict[str, float]:
+    """Run validation steps whose logits are given, then end the epoch; return logged values."""
+    logged: dict[str, float] = {}
+    monkeypatch.setattr(module, "log", lambda name, value, **kw: logged.__setitem__(name, value))
+    for logits, masks in batches:
+        monkeypatch.setattr(module, "forward", lambda images, logits=logits: logits)
+        module.validation_step((torch.zeros(1, 3, 4, 4), masks), 0)
+    module.on_validation_epoch_end()
+    return logged
+
+
+def test_validation_metrics_are_global_over_the_epoch(monkeypatch) -> None:
+    module = _bce_module()
+    target = torch.tensor(_HALF, dtype=torch.long).view(1, 4, 4)
+    all_on = [[1, 1, 1, 1]] * 4
+
+    # Batch 1 exact (8 TP); batch 2 predicts all 16 pixels for 8 targets (8 TP, 8 FP).
+    logged = _val_epoch(module, [(_logits(_HALF), target), (_logits(all_on), target)], monkeypatch)
+
+    tp, pred, true = 16, 8 + 16, 8 + 8
+    assert logged["val_dice"] == pytest.approx(2 * tp / (pred + true), rel=1e-5)
+    assert logged["val_iou"] == pytest.approx(tp / (pred + true - tp), rel=1e-5)
+
+
+def test_validation_step_keeps_no_reference_to_the_batch(monkeypatch) -> None:
+    """Validation keeps pixel counts only, so a large validation set does not pile up in memory."""
+    import gc
+    import weakref
+
+    module = _bce_module()
+    monkeypatch.setattr(module, "log", lambda *args, **kwargs: None)
+    logits = _logits(_HALF)
+    monkeypatch.setattr(module, "forward", lambda images: logits)
+    masks = torch.tensor(_HALF, dtype=torch.long).view(1, 4, 4)
+    alive = weakref.ref(masks)
+
+    module.validation_step((torch.zeros(1, 3, 4, 4), masks), 0)
+    del masks
+    gc.collect()
+
+    assert alive() is None, "validation must keep counts, not each batch's masks"
+
+
+def test_validation_epoch_end_rejects_non_binary_targets(monkeypatch) -> None:
+    module = _bce_module()
+    soft = torch.tensor([[0.75, 0.75, 0.25, 0.25]] * 4).view(1, 4, 4)
+
+    with pytest.raises(ValueError, match="0 and 1"):
+        _val_epoch(module, [(_logits(_HALF), soft)], monkeypatch)
+
+
+def test_validation_metrics_reset_between_epochs(monkeypatch) -> None:
+    module = _bce_module()
+    target = torch.tensor(_HALF, dtype=torch.long).view(1, 4, 4)
+    _val_epoch(module, [(_logits([[0, 0, 1, 1]] * 4), target)], monkeypatch)
+
+    logged = _val_epoch(module, [(_logits(_HALF), target)], monkeypatch)
+
+    assert logged["val_dice"] == pytest.approx(1.0), "each validation starts from zero counts"
+
+
+def test_validation_epoch_end_without_batches_logs_nothing(monkeypatch) -> None:
+    module = _bce_module()
+
+    logged = _val_epoch(module, [], monkeypatch)
+
+    assert logged == {}, "no validation batch, no validation metric"
+
+
 def test_training_step_creates_no_float64_tensor(monkeypatch) -> None:
     from torch.overrides import TorchFunctionMode
 

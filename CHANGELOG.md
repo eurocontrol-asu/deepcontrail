@@ -6,6 +6,12 @@ All notable changes to DeepContrail are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Validation during training no longer keeps every batch's predictions and masks until the end
+  of the epoch (two int64 copies of each map, 16 bytes per pixel): it adds up pixel counts, so its
+  memory no longer grows with the validation set. `val_dice` and `val_iou` are unchanged.
+
 ## [0.3.1] - 2026-11-23
 
 Documentation and metadata only: the code and the pretrained model are unchanged.
