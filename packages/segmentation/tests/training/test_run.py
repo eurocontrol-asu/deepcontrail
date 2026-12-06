@@ -312,3 +312,77 @@ def test_prepare_training_records_the_exact_train_and_val_records(
         "the logger records which validation records the run used"
     )
     assert hparams["data/train_split_fingerprint"] == split_fingerprint(train)
+
+
+# --- float32 matmul precision: set for training, never leaked ------------------------------------
+
+
+@pytest.fixture
+def highest_matmul_precision():
+    """Start from PyTorch's default precision and restore whatever was set before the test."""
+    import torch
+
+    before = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    yield
+    torch.set_float32_matmul_precision(before)
+
+
+def test_prepare_training_leaves_the_matmul_precision_unchanged(
+    tmp_path: Path, synthetic_root: Path, highest_matmul_precision: None
+):
+    import torch
+
+    from deepcontrail.segmentation.training import prepare_training
+
+    prepare_training(
+        _config(tmp_path, synthetic_root), output_dir=tmp_path, run_name="r", accelerator="cpu"
+    )
+
+    assert torch.get_float32_matmul_precision() == "highest", (
+        "assembling a run must not change the process-wide matmul precision"
+    )
+
+
+def test_fit_trains_at_medium_matmul_precision_then_restores_the_callers(
+    tmp_path: Path, synthetic_root: Path, highest_matmul_precision: None, monkeypatch
+):
+    import torch
+
+    from deepcontrail.segmentation.training import prepare_training
+
+    run = prepare_training(
+        _config(tmp_path, synthetic_root), output_dir=tmp_path, run_name="r", accelerator="cpu"
+    )
+    seen: list[str] = []
+    monkeypatch.setattr(
+        run.trainer,
+        "fit",
+        lambda *args, **kwargs: seen.append(torch.get_float32_matmul_precision()),
+    )
+
+    run.fit()
+
+    assert seen == ["medium"], "training runs at medium precision (Tensor Cores)"
+    assert torch.get_float32_matmul_precision() == "highest", "the caller's precision comes back"
+
+
+def test_fit_restores_the_matmul_precision_when_training_fails(
+    tmp_path: Path, synthetic_root: Path, highest_matmul_precision: None, monkeypatch
+):
+    import torch
+
+    from deepcontrail.segmentation.training import prepare_training
+
+    run = prepare_training(
+        _config(tmp_path, synthetic_root), output_dir=tmp_path, run_name="r", accelerator="cpu"
+    )
+
+    def crash(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("out of memory")
+
+    monkeypatch.setattr(run.trainer, "fit", crash)
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        run.fit()
+    assert torch.get_float32_matmul_precision() == "highest", "restored even when fit raises"
