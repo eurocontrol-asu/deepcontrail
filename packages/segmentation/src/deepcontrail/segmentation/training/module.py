@@ -8,8 +8,6 @@ import pytorch_lightning as pl
 import torch
 import torch.nn.functional as F
 
-from deepcontrail.core.metrics import dice_coefficient, iou_score
-
 
 class SegmentationModule(pl.LightningModule):
     """Thin Lightning wrapper around a plain ``nn.Module`` segmentation model.
@@ -64,12 +62,12 @@ class SegmentationModule(pl.LightningModule):
         self.optimizer_name = optimizer
         self.native_size = native_size
 
-        self._val_preds: list[torch.Tensor] = []
-        self._val_targets: list[torch.Tensor] = []
-        # Running (overlap, predicted, target) pixel counts of the training epoch: global
-        # train Dice/IoU at constant memory. A plain attribute, not a buffer, so the
-        # state_dict (and loading existing checkpoints) is unchanged.
+        # Running (overlap, predicted, target) pixel counts of the training epoch, and of the
+        # validation epoch (plus its target pixels that are neither 0 nor 1): global Dice/IoU at
+        # constant memory, however large the validation set. Plain attributes, not buffers, so
+        # the state_dict (and loading existing checkpoints) is unchanged.
         self._train_counts: torch.Tensor | None = None
+        self._val_counts: torch.Tensor | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass, resizing model output back to native mask resolution.
@@ -113,38 +111,57 @@ class SegmentationModule(pl.LightningModule):
         if self._train_counts is None:
             return
         overlap, predicted, target = self._train_counts.tolist()
-        smooth = 1e-6  # as in deepcontrail.core.metrics: empty prediction and target give 1
-        self.log(
-            "train_dice", (2 * overlap + smooth) / (predicted + target + smooth), prog_bar=True
-        )
-        self.log("train_iou", (overlap + smooth) / (predicted + target - overlap + smooth))
+        dice, iou = _pooled_dice_iou(overlap, predicted, target)
+        self.log("train_dice", dice, prog_bar=True)
+        self.log("train_iou", iou)
         self._train_counts = None
 
     def validation_step(self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> None:
-        """Accumulate predictions and targets for global Dice at epoch end."""
+        """Accumulate the pixel counts of the epoch's global Dice and IoU (threshold 0.5).
+
+        Four integers are kept per epoch (overlap, predicted, target, and target pixels that are
+        neither 0 nor 1), never the batch's maps: the memory does not grow with the validation set.
+        """
         images, masks = batch
         logits = self(images)
         loss = self.loss_fn(logits, masks.float())
 
-        preds_binary = (torch.sigmoid(logits).squeeze(1) > 0.5).long()
-        self._val_preds.append(preds_binary.cpu())
-        self._val_targets.append(masks.cpu())
+        with torch.no_grad():
+            preds = torch.sigmoid(logits).squeeze(1) > 0.5
+            targets = masks == 1
+            not_binary = (masks != 0) & ~targets
+            counts = torch.stack(
+                [(preds & targets).sum(), preds.sum(), targets.sum(), not_binary.sum()]
+            )
+            self._val_counts = counts if self._val_counts is None else self._val_counts + counts
 
         self.log("val_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
 
     def on_validation_epoch_end(self) -> None:
-        """Compute global Dice and IoU across the full validation set."""
-        all_preds = torch.cat(self._val_preds)
-        all_targets = torch.cat(self._val_targets)
+        """Log global Dice and IoU (threshold 0.5) over the whole validation set, then reset.
 
-        global_dice = dice_coefficient(all_preds, all_targets)
-        global_iou = iou_score(all_preds, all_targets)
+        The same values as ``deepcontrail.core.metrics`` on the concatenated maps. Nothing is
+        logged when the epoch had no batch.
 
-        self.log("val_dice", global_dice, prog_bar=True)
-        self.log("val_iou", global_iou, prog_bar=True)
-
-        self._val_preds.clear()
-        self._val_targets.clear()
+        Raises
+        ------
+        ValueError
+            If a validation target held a value other than 0 or 1: validation scores binary
+            masks (the strict consensus), as the core metrics require.
+        """
+        if self._val_counts is None:
+            return
+        overlap, predicted, target, not_binary = self._val_counts.tolist()
+        self._val_counts = None
+        if not_binary:
+            msg = (
+                f"validation targets must contain only 0 and 1, got {not_binary} pixel(s) "
+                "with another value"
+            )
+            raise ValueError(msg)
+        dice, iou = _pooled_dice_iou(overlap, predicted, target)
+        self.log("val_dice", dice, prog_bar=True)
+        self.log("val_iou", iou, prog_bar=True)
 
     def configure_optimizers(self) -> dict[str, Any]:
         """Build optimizer and learning rate scheduler."""
@@ -188,3 +205,14 @@ class SegmentationModule(pl.LightningModule):
                 "interval": self.scheduler_interval,
             },
         }
+
+
+def _pooled_dice_iou(overlap: int, predicted: int, target: int) -> tuple[float, float]:
+    """Return Dice and IoU from pooled pixel counts, as ``deepcontrail.core.metrics`` gives them.
+
+    The smoothing is the core metrics' (1e-6), so an empty prediction and target give 1.
+    """
+    smooth = 1e-6
+    dice = (2 * overlap + smooth) / (predicted + target + smooth)
+    iou = (overlap + smooth) / (predicted + target - overlap + smooth)
+    return dice, iou
