@@ -1,17 +1,17 @@
 name: Release
 
-# Publishing a GitHub release (tag vX.Y.Z) builds the five packages, publishes them to PyPI and
+# Publishing a GitHub release (tag vX.Y.Z) builds the six packages, publishes them to PyPI and
 # attaches the files to the release. Running the workflow by hand publishes to TestPyPI instead,
 # to rehearse a release. Both use PyPI trusted publishing: no token is stored in the repository.
 #
 # Each package is published from its own environment (pypi-<name>, testpypi-<name>): PyPI does
 # not accept two pending trusted publishers with the same owner, repository, workflow and
-# environment, so five packages from one repository need five environment names.
+# environment, so six packages from one repository need six environment names.
 #
 # One-time setup on pypi.org and test.pypi.org: add a (pending) trusted publisher with owner
 # eurocontrol-asu, repository deepcontrail and workflow release.yml for each package:
 # - deepcontrail-<name>, environment pypi-<name> (testpypi-<name>), for each <name> in core,
-#   segmentation, instance and opencontrails;
+#   segmentation, instance, contraillife and opencontrails;
 # - deepcontrail (the code-free package that installs the library), environment
 #   pypi-deepcontrail (testpypi-deepcontrail).
 # PyPI accepts at most three pending publishers per account: register the others once the first
@@ -69,7 +69,7 @@ jobs:
       # the others; re-run the failed job once it is fixed.
       fail-fast: false
       matrix:
-        package: [deepcontrail, core, segmentation, instance, opencontrails]
+        package: [deepcontrail, core, segmentation, instance, contraillife, opencontrails]
     environment:
       name: pypi-${{ matrix.package }}
       url: https://pypi.org/project/${{ matrix.package == 'deepcontrail' && 'deepcontrail' || format('deepcontrail-{0}', matrix.package) }}/
@@ -95,7 +95,7 @@ jobs:
       # the others; re-run the failed job once it is fixed.
       fail-fast: false
       matrix:
-        package: [deepcontrail, core, segmentation, instance, opencontrails]
+        package: [deepcontrail, core, segmentation, instance, contraillife, opencontrails]
     environment:
       name: testpypi-${{ matrix.package }}
       url: https://test.pypi.org/project/${{ matrix.package == 'deepcontrail' && 'deepcontrail' || format('deepcontrail-{0}', matrix.package) }}/

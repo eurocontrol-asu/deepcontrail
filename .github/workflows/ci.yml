@@ -88,6 +88,12 @@ jobs:
             path: packages/instance
             extras: --extra map --extra scores
             python: "3.13"
+          - package: deepcontrail-contraillife
+            path: tools/contraillife
+            python: "3.11"
+          - package: deepcontrail-contraillife
+            path: tools/contraillife
+            python: "3.13"
           - package: deepcontrail-opencontrails
             path: tools/opencontrails
             python: "3.11"

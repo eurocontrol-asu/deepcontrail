@@ -24,8 +24,9 @@ def test_installing_deepcontrail_gives_the_instance_extras(extra: str):
     importlib.import_module(extra)
 
 
-def test_deepcontrail_requires_the_library_but_not_the_converter():
+def test_deepcontrail_requires_the_library_but_not_the_converters():
     required = " ".join(requires("deepcontrail") or [])
 
     assert all(name in required for name in LIBRARY)
     assert "deepcontrail-opencontrails" not in required, "the converter (TensorFlow) is a tool"
+    assert "deepcontrail-contraillife" not in required, "the converters are installed on their own"
