@@ -83,4 +83,6 @@ def test_build_model_memory_follows_flow_starts_as_the_correlation_model(full_pr
     x = torch.rand(1, 10, 32, 32, generator=torch.Generator().manual_seed(3))
 
     with torch.no_grad():
-        torch.testing.assert_close(memory_follows(x), fixed_memory(x), atol=1e-5, rtol=0, msg="memory injection at zero")
+        torch.testing.assert_close(
+            memory_follows(x), fixed_memory(x), atol=1e-5, rtol=0, msg="memory injection at zero"
+        )
