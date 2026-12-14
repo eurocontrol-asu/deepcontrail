@@ -1,6 +1,6 @@
 [project]
 name = "deepcontrail"
-version = "0.3.1"
+version = "0.4.0"
 description = "DeepContrail — contrail detection in satellite imagery: installs the whole library."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,9 +22,9 @@ classifiers = [
 ]
 # No code of its own: it installs the library packages, released together with it.
 dependencies = [
-    "deepcontrail-core>=0.3,<0.4",
-    "deepcontrail-segmentation>=0.3,<0.4",
-    "deepcontrail-instance[map,scores]>=0.3,<0.4",
+    "deepcontrail-core>=0.4,<0.5",
+    "deepcontrail-segmentation>=0.4,<0.5",
+    "deepcontrail-instance[map,scores]>=0.4,<0.5",
 ]
 
 [project.urls]
