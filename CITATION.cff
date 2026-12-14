@@ -17,6 +17,8 @@ keywords:
   - instance segmentation
   - satellite imagery
   - GOES-16
+  - MTG-I1
+  - Meteosat
 references:
   - type: article
     title: "Contrail Detection on GOES-16 ABI With the OpenContrails Dataset"
@@ -59,3 +61,23 @@ references:
     collection-title: "Proceedings of the SESAR Innovation Days"
     year: 2024
     url: "https://sesar.eu/sites/default/files/documents/sid/2024/papers/SIDs_2024_paper_028%20final.pdf"
+  - type: data
+    title: "ContrailLife: contrails labelled in every frame and tracked through 8-hour Meteosat Third Generation satellite image sequences"
+    authors:
+      - family-names: Ballerini
+        given-names: Franck
+      - family-names: Jarry
+        given-names: Gabriel
+      - family-names: Very
+        given-names: Philippe
+      - family-names: Heffar
+        given-names: Amine
+      - family-names: Dalmau
+        given-names: Ramon
+      - family-names: de Buyl
+        given-names: Pierre
+    publisher:
+      name: Zenodo
+    version: 1.0.0
+    doi: 10.5281/zenodo.25023635
+    year: 2026

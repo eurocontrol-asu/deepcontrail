@@ -83,7 +83,7 @@ from deepcontrail.instance import load_instance_step, to_coco_results
 from deepcontrail.segmentation import load_pretrained, predict
 
 root = snapshot_download("eurocontrol-asu/deepcontrail-samples", repo_type="dataset")
-model = load_pretrained("eurocontrol-asu/deepcontrail-segmentation", revision="v0.1.0")
+model = load_pretrained("eurocontrol-asu/deepcontrail-segmentation-goes", revision="v0.1.0")
 bands = np.load(f"{root}/spectral_bands/test/1801360214472457069.npy")
 composite = false_color_from_spectral(bands, model.config.false_color, read_band_manifest(root))
 probabilities = predict(model, composite, tta=model.config.tta)

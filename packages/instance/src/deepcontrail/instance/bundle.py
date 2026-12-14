@@ -9,7 +9,7 @@ tuned for its model, as two optional files next to the weights:
 This module reads and writes them from a folder only, so ``deepcontrail.instance`` never imports
 ``deepcontrail.segmentation``::
 
-    model = load_pretrained("eurocontrol-asu/deepcontrail-segmentation")
+    model = load_pretrained("eurocontrol-asu/deepcontrail-segmentation-goes")
     step = load_instance_step(model.directory, tta=True)
     masks, scores = step(predict(model, composite, tta=True))
 """

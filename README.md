@@ -7,12 +7,15 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24130966.svg)](https://doi.org/10.5281/zenodo.24130966)
 
 Open-source library for **contrail detection in satellite imagery**. It does semantic and
-instance segmentation of contrails in GOES-16 imagery; tracking, flight attribution and altitude
-estimation are planned (see [Goal](#goal)).
+instance segmentation of contrails in GOES-16 imagery, and semantic segmentation of contrail
+sequences in MTG-I1 FCI imagery; tracking, flight attribution and altitude estimation are planned
+(see [Goal](#goal)).
 
 This repository will host every phase of the project. **The current release ships the first two
 phases: semantic and instance segmentation** of contrails in GOES-16 ABI imagery, trained and
-evaluated on the OpenContrails dataset. The later phases will be added as they are developed.
+evaluated on the OpenContrails dataset, and **semantic segmentation in MTG-I1 FCI imagery**,
+trained and evaluated on the ContrailLife dataset. The later phases will be added as they are
+developed.
 
 **Status: alpha.** The API may change between minor versions. The packages support Python 3.11
 to 3.13 and are tested on Linux. Training is meant for a GPU; prediction also runs on a CPU.
@@ -23,6 +26,7 @@ Provide a clean, well-typed, and reusable library for detecting contrails in sat
 Development follows a phased roadmap:
 
 1. **Semantic segmentation**: detect contrail pixels in GOES-16 imagery (**released in v0.1.0**)
+   and in MTG-I1 FCI sequences (**released in v0.4.0**)
 2. **Instance segmentation**: separate individual contrails (**released in v0.3.0**, tuned on
    GOES-16; MTG next)
 3. **Tracking**: follow contrails across time steps
@@ -40,8 +44,11 @@ packages that share the `deepcontrail` namespace:
 | [`deepcontrail-segmentation`](packages/segmentation) | `deepcontrail.segmentation` | Semantic segmentation: dataset, models, losses, training (`train`), pretrained models (`load_pretrained`, `predict`) |
 | [`deepcontrail-instance`](packages/instance) | `deepcontrail.instance` | Instance segmentation: splits a segmentation map into individual contrails (Mannstein pipeline, learned scores); torch-free |
 | [`deepcontrail-opencontrails`](tools/opencontrails) | `deepcontrail.opencontrails` | Converter from the OpenContrails TFRecords to the dataset format (a tool, not part of the library) |
+| [`deepcontrail-contraillife`](tools/contraillife) | `deepcontrail.contraillife` | Converter from ContrailLife (MTG-I1 FCI) to the dataset format (a tool, not part of the library) |
 
 ## Results: semantic segmentation
+
+### GOES-16 ABI
 
 Reference model: Unet++ with a CAFormer-B36 encoder at 512 px, trained 40 epochs on the
 OpenContrails `20250305` export with
@@ -49,7 +56,8 @@ OpenContrails `20250305` export with
 CAFormer has no feature map at half the input resolution, which Unet++ needs: `build_model` adds a
 small convolutional stem for that level (see [`packages/segmentation`](packages/segmentation)).
 Its weights are on the Hugging Face Hub as
-[`eurocontrol-asu/deepcontrail-segmentation`](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation).
+[`eurocontrol-asu/deepcontrail-segmentation-goes`](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation-goes)
+(formerly `eurocontrol-asu/deepcontrail-segmentation`; the old name still works).
 Global Dice on the held-out test split (1,879 scenes):
 
 | Inference | Threshold | Test Dice |
@@ -68,6 +76,33 @@ The released model scored **0.70414 private / 0.69328 public** on the hidden tes
 Kaggle *Google Research – Identify Contrails to Reduce Global Warming* competition (TTA,
 threshold 0.5). Kaggle's labels follow the older `20230419` export,
 which differs from `20250305` (see [Data notes](#data-notes)).
+
+### MTG-I1 FCI
+
+MTG-I1 FCI, the imager of Meteosat Third Generation, scans Europe and Africa every 10 minutes. The
+MTG model is Unet++ with a CAFormer-B36 encoder, started from the GOES-16 model above and fine-tuned
+on [ContrailLife](https://doi.org/10.5281/zenodo.25023634) with
+[`packages/segmentation/configs/mtg.yaml`](packages/segmentation/configs/mtg.yaml). It predicts
+frame t of a sequence from:
+- the frames t − 10 min, t and t + 10 min, aligned on frame t by a motion the model finds itself;
+- its own prediction for the previous frame (a *track memory*), so it keeps following a contrail
+  as it ages and fades.
+
+Its weights are on the Hugging Face Hub as
+[`eurocontrol-asu/deepcontrail-segmentation-mtg`](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation-mtg).
+Global Dice on the held-out test split (1,104 frames, 23 sequences from 14 days, never used for
+training or model selection), against the majority of the three labellers, frames predicted in
+time order:
+
+| Inference | Threshold | Test Dice |
+|---|---|---|
+| Single pass | 0.5 | 0.660 |
+| Single pass | 0.45, tuned on validation | 0.653 |
+| D4 test-time augmentation (8×) | 0.5 | 0.666 |
+| D4 test-time augmentation (8×) | 0.45, tuned on validation | **0.658** |
+
+Three trainings of the same recipe (seeds 42–44) scored 0.658, 0.662 and 0.666 (TTA, 0.45); the
+published model is the first. The instance step is not tuned for MTG yet.
 
 ## Results: instance segmentation
 
@@ -95,6 +130,7 @@ pip install deepcontrail-segmentation               # semantic segmentation, pre
 pip install "deepcontrail-segmentation[mlflow]"     # + the optional MLflow logger
 pip install "deepcontrail-instance[map,scores]"     # instance segmentation
 pip install deepcontrail-opencontrails              # the OpenContrails converter (TensorFlow)
+pip install deepcontrail-contraillife               # the ContrailLife converter (MTG-I1 FCI)
 ```
 
 For development, clone the repository and let [uv](https://docs.astral.sh/uv/) install the
@@ -123,7 +159,7 @@ from deepcontrail.core import false_color_from_spectral, read_band_manifest
 from deepcontrail.segmentation import load_pretrained, predict
 
 root = snapshot_download("eurocontrol-asu/deepcontrail-samples", repo_type="dataset")
-model = load_pretrained("eurocontrol-asu/deepcontrail-segmentation", revision="v0.1.0")
+model = load_pretrained("eurocontrol-asu/deepcontrail-segmentation-goes", revision="v0.1.0")
 bands = np.load(f"{root}/spectral_bands/test/1801360214472457069.npy")
 composite = false_color_from_spectral(bands, model.config.false_color, read_band_manifest(root))
 probabilities = predict(model, composite, tta=model.config.tta)  # (256, 256), float32 in [0, 1]
@@ -132,8 +168,41 @@ mask = probabilities > model.config.threshold
 
 With your own data, `root` is any dataset in the DeepContrail format (see [Data](#data)).
 `load_pretrained` also takes a local folder. The
-[model card](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation) describes the
+[model card](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation-goes) describes the
 training, the scores and the limits.
+
+### Predict an MTG-I1 FCI sequence
+
+The same dataset holds a short MTG sequence (4 frames, 10 minutes apart, in `mtg/`). The MTG model
+predicts a whole sequence in time order, each frame from its neighbours and from its own
+prediction for the previous frame:
+
+```python
+import numpy as np
+from huggingface_hub import snapshot_download
+from deepcontrail.core import false_color_from_spectral, read_band_manifest
+from deepcontrail.segmentation import load_pretrained, predict_sequence
+
+root = snapshot_download("eurocontrol-asu/deepcontrail-samples", repo_type="dataset") + "/mtg"
+model = load_pretrained("eurocontrol-asu/deepcontrail-segmentation-mtg", revision="v0.1.0")
+manifest = read_band_manifest(root)
+ids = open(f"{root}/splits_test.txt").read().split()  # one sequence, in time order
+composites = [
+    false_color_from_spectral(
+        np.load(f"{root}/spectral_bands/test/{i}.npy"), model.config.false_color, manifest
+    )
+    for i in ids
+]
+for frame_id, probabilities in zip(ids, predict_sequence(model, composites)):
+    mask = probabilities > model.config.threshold  # (1024, 1024)
+```
+
+Give the frames of one sequence in time order, 10 minutes apart: the prediction for frame t waits
+for frame t + 10 min. A 20-minute cadence costs about 0.008 Dice and 10% of missing frames about
+0.002 (validation); after a gap of more than 60–90 minutes, start a new sequence. The
+[input contract](packages/segmentation#temporal-and-track-memory-models) and the
+[model card](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation-mtg) give the
+details; the data the model expects is described under [MTG-I1 FCI data](#mtg-i1-fci-data-contraillife).
 
 ### Separate the contrails
 
@@ -184,6 +253,47 @@ Cloud Storage bucket `goes_contrails_dataset`; download the `20250305` export wi
 gcloud storage cp -r gs://goes_contrails_dataset/20250305 .
 ```
 
+### MTG-I1 FCI data (ContrailLife)
+
+[ContrailLife](https://doi.org/10.5281/zenodo.25023634) holds 120 sequences of MTG-I1 FCI frames,
+10 minutes apart (5,719 frames from November 2024 to September 2025, about 1,000 × 1,000 km
+each), every frame drawn by three labellers; its labels are under the CC BY 4.0 licence. The
+record publishes the labels and the code that rebuilds the frames from the FCI Level-1c data of
+the [EUMETSAT Data Store](https://data.eumetsat.int/) (a free account; see its "Getting the
+frames"). Build the frames with that code, then convert them with their labels:
+
+```bash
+uv run deepcontrail-convert-contraillife --record /path/to/contraillife \
+    --frames /path/to/contraillife/frames --output-dir /path/to/mtg_dataset
+uv run deepcontrail-validate /path/to/mtg_dataset --deep
+```
+
+The converter keeps the whole-day split the MTG model was trained, selected and tested on (the
+validation frames stay in `train/` and are listed in `splits_val.txt`). The model trains on the
+mean of the three labellers (`probability_masks`) and is scored against their majority
+(`semantic_masks`, pixels drawn by at least two).
+
+**The data the model expects.** Frames on a ~1 km grid (UTM, bilinear resampling of the FCI
+channels, as satpy's `ash_22_12_1` composite), float32, NaN where there is no data, at least
+512 × 512 px (larger frames are predicted in overlapping 512 px tiles), with these channels:
+
+| Band key | Quantity | Native resolution | In the composite |
+|---|---|---|---|
+| `ir_105` | 10.5 µm brightness temperature (K) | 1 km (HRFI) | B = `ir_105` on [243, 303] K |
+| `ir_87` | 8.7 µm brightness temperature (K) | 2 km (FDHSI) | G = `ir_105` − `ir_87` on [−4, 5] K |
+| `ir_123_minus_ir_105` | 12.3 µm − 10.5 µm (K) | 2 km (FDHSI) | R on [−4, 2] K |
+
+The composite is the standard ash RGB, the same as for GOES-16; NaN pixels become black, as in
+the labelling tool. The scores above hold for frames built with ContrailLife's code, which renders
+exactly what the model was trained on; frames from another pipeline must match this table.
+
+**New dates.** ContrailLife's code builds any FCI slot, not only the dataset's: write a CSV with
+the columns `frame_id`, `sequence`, `time_utc`, `utm_zone` and `frame_band` (one row per frame,
+10 minutes apart; zone and band as in ContrailLife's "Geographic coordinates"), run its
+`download_raw.py` and `build_frames.py` on it, read each frame with
+`deepcontrail.contraillife.frames.read_frame`, and predict the sequence as in the
+[quickstart](#predict-an-mtg-i1-fci-sequence).
+
 ### Data notes
 
 - **Ash RGB recipe.** The models use the standard ash RGB: R = B15 − B14 on [−4, 2] K,
@@ -227,8 +337,8 @@ the reported results come from training and evaluation runs, not from the assist
 
 If you use DeepContrail, please cite it
 ([doi:10.5281/zenodo.24130966](https://doi.org/10.5281/zenodo.24130966), all versions); GitHub's
-"Cite this repository" button gives the reference from [CITATION.cff](CITATION.cff). If you use the pretrained model or the OpenContrails
-data, please also cite the dataset:
+"Cite this repository" button gives the reference from [CITATION.cff](CITATION.cff). If you use
+the GOES-16 model or the OpenContrails data, please also cite the dataset:
 
 ```bibtex
 @article{Ng2024ContrailDO,
@@ -238,6 +348,21 @@ data, please also cite the dataset:
   year={2024},
   volume={62},
   pages={1-14}
+}
+```
+
+If you use the MTG model or the ContrailLife data, please cite ContrailLife
+([doi:10.5281/zenodo.25023634](https://doi.org/10.5281/zenodo.25023634), all versions; the entry
+below is version 1.0.0, the one the MTG model was trained on):
+
+```bibtex
+@dataset{ContrailLife_v1,
+  author    = {Ballerini, Franck and Jarry, Gabriel and Very, Philippe and Heffar, Amine and Dalmau, Ramon and de Buyl, Pierre},
+  title     = {ContrailLife: contrails labelled in every frame and tracked through 8-hour Meteosat Third Generation satellite image sequences},
+  publisher = {Zenodo},
+  version   = {1.0.0},
+  year      = {2026},
+  doi       = {10.5281/zenodo.25023635}
 }
 ```
 
@@ -256,8 +381,9 @@ DeepContrail continues an earlier study of contrail segmentation on GOES-16 by t
 ## Acknowledgements
 
 The models are trained on the [OpenContrails](https://sites.research.google/gr/contrails/public-datasets/)
-dataset by Google Research. GOES-16 imagery is courtesy of NOAA. The segmentation models build on
-[segmentation-models-pytorch](https://github.com/qubvel-org/segmentation_models.pytorch),
+dataset by Google Research and on ContrailLife. GOES-16 imagery is courtesy of NOAA; the MTG-I1
+FCI data come from EUMETSAT (the MTG samples contain modified EUMETSAT Meteosat data 2026). The
+segmentation models build on [segmentation-models-pytorch](https://github.com/qubvel-org/segmentation_models.pytorch),
 [timm](https://github.com/huggingface/pytorch-image-models) and
 [PyTorch Lightning](https://github.com/Lightning-AI/pytorch-lightning). The instance package's
 references are listed in [`packages/instance`](packages/instance#references-and-acknowledgements).
@@ -279,5 +405,6 @@ email [github-asu@eurocontrol.int](mailto:github-asu@eurocontrol.int).
 ## License
 
 The code is licensed under the [European Union Public Licence v1.2 (EUPL-1.2)](LICENSE). The
-pretrained weights are released under the Apache License 2.0; see their
-[model card](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation).
+pretrained weights are released under the Apache License 2.0; see their model cards
+([GOES-16](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation-goes),
+[MTG-I1 FCI](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation-mtg)).
