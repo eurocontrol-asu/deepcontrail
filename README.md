@@ -96,12 +96,12 @@ time order:
 
 | Inference | Threshold | Test Dice |
 |---|---|---|
-| Single pass | 0.5 | 0.660 |
-| Single pass | 0.45, tuned on validation | 0.653 |
-| D4 test-time augmentation (8×) | 0.5 | 0.666 |
-| D4 test-time augmentation (8×) | 0.45, tuned on validation | **0.658** |
+| Single pass | 0.5 | 0.6596 |
+| Single pass | 0.45, tuned on validation | 0.6525 |
+| D4 test-time augmentation (8×) | 0.5 | 0.6657 |
+| D4 test-time augmentation (8×) | 0.45, tuned on validation | **0.6576** |
 
-Three trainings of the same recipe (seeds 42–44) scored 0.658, 0.662 and 0.666 (TTA, 0.45); the
+Three trainings of the same recipe (seeds 42–44) scored 0.6576, 0.6623 and 0.6656 (TTA, 0.45); the
 published model is the first. The instance step is not tuned for MTG yet.
 
 ## Results: instance segmentation
@@ -125,7 +125,7 @@ The packages are on PyPI; installing one installs `deepcontrail-core` too, and `
 installs the whole library:
 
 ```bash
-pip install deepcontrail                            # the whole library (all but the converter)
+pip install deepcontrail                            # the whole library (all but the converters)
 pip install deepcontrail-segmentation               # semantic segmentation, pretrained models
 pip install "deepcontrail-segmentation[mlflow]"     # + the optional MLflow logger
 pip install "deepcontrail-instance[map,scores]"     # instance segmentation
@@ -139,7 +139,7 @@ workspace:
 ```bash
 git clone https://github.com/eurocontrol-asu/deepcontrail.git
 cd deepcontrail
-uv sync                    # all packages, the dev tools and the training scripts' dependencies
+uv sync                    # the library, the dev tools and the training scripts' dependencies
 uv sync --group convert    # + the OpenContrails converter (TensorFlow)
 ```
 
@@ -147,10 +147,10 @@ uv sync --group convert    # + the OpenContrails converter (TensorFlow)
 
 ### Predict with the pretrained model
 
-Five sample scenes are published as the Hugging Face dataset
+Five sample scenes are published in the Hugging Face dataset
 [`eurocontrol-asu/deepcontrail-samples`](https://huggingface.co/datasets/eurocontrol-asu/deepcontrail-samples)
-(31 MB, OpenContrails test scenes in the dataset format), so this runs in a minute after
-`pip install deepcontrail-segmentation`:
+(OpenContrails test scenes in the dataset format; 111 MB with the MTG sequence below), so this
+runs in a minute after `pip install deepcontrail-segmentation`:
 
 ```python
 import numpy as np
@@ -206,8 +206,8 @@ details; the data the model expects is described under [MTG-I1 FCI data](#mtg-i1
 
 ### Separate the contrails
 
-The model bundle also holds the instance step tuned for this model. Continuing from above, after
-`pip install "deepcontrail-instance[map]"`:
+The GOES-16 model bundle also holds the instance step tuned for that model (the MTG model has none
+yet). Continuing from the GOES-16 example above, after `pip install "deepcontrail-instance[map]"`:
 
 ```python
 from deepcontrail.instance import load_instance_step, to_coco_results
@@ -263,8 +263,9 @@ the [EUMETSAT Data Store](https://data.eumetsat.int/) (a free account; see its "
 frames"). Build the frames with that code, then convert them with their labels:
 
 ```bash
-uv run deepcontrail-convert-contraillife --record /path/to/contraillife \
-    --frames /path/to/contraillife/frames --output-dir /path/to/mtg_dataset
+uv run --package deepcontrail-contraillife deepcontrail-convert-contraillife \
+    --record /path/to/contraillife --frames /path/to/contraillife/frames \
+    --output-dir /path/to/mtg_dataset
 uv run deepcontrail-validate /path/to/mtg_dataset --deep
 ```
 
@@ -290,9 +291,22 @@ exactly what the model was trained on; frames from another pipeline must match t
 **New dates.** ContrailLife's code builds any FCI slot, not only the dataset's: write a CSV with
 the columns `frame_id`, `sequence`, `time_utc`, `utm_zone` and `frame_band` (one row per frame,
 10 minutes apart; zone and band as in ContrailLife's "Geographic coordinates"), run its
-`download_raw.py` and `build_frames.py` on it, read each frame with
-`deepcontrail.contraillife.frames.read_frame`, and predict the sequence as in the
-[quickstart](#predict-an-mtg-i1-fci-sequence).
+`download_raw.py` and `build_frames.py` on it, then make the composites of the built frames
+(`pip install deepcontrail-contraillife`) and predict them as in the
+[quickstart](#predict-an-mtg-i1-fci-sequence):
+
+```python
+from deepcontrail.contraillife.bands import band_manifest
+from deepcontrail.contraillife.frames import read_frame
+from deepcontrail.core import BandManifest, false_color_from_spectral
+
+manifest = BandManifest.model_validate(band_manifest())  # the bands of a built frame
+composites = [
+    false_color_from_spectral(read_frame(path), model.config.false_color, manifest)
+    for path in paths  # the built frames of one sequence, in time order
+]
+maps = list(predict_sequence(model, composites))
+```
 
 ### Data notes
 
@@ -358,7 +372,7 @@ below is version 1.0.0, the one the MTG model was trained on):
 ```bibtex
 @dataset{ContrailLife_v1,
   author    = {Ballerini, Franck and Jarry, Gabriel and Very, Philippe and Heffar, Amine and Dalmau, Ramon and de Buyl, Pierre},
-  title     = {ContrailLife: contrails labelled in every frame and tracked through 8-hour Meteosat Third Generation satellite image sequences},
+  title     = {ContrailLife: Frame-by-frame contrail annotations and tracks in Meteosat Third Generation imagery},
   publisher = {Zenodo},
   version   = {1.0.0},
   year      = {2026},
