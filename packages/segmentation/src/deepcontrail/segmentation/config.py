@@ -5,9 +5,9 @@ Uses only pydantic so that ``import deepcontrail.segmentation`` stays torch-free
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from deepcontrail.core.config import DatasetConfig
 
@@ -55,6 +55,60 @@ class AugmentationConfig(BaseModel):
     brightness_contrast: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
 
 
+class MemoryCorruptionConfig(BaseModel):
+    """Training-time corruption of the memory, so the previous label looks like a prediction.
+
+    At inference the memory is the model's own prediction for the previous frame: incomplete,
+    shifted and soft. Each training item draws, in order: an empty memory (``empty_rate``); else
+    contrails removed one by one (``drop_rate``), a false shifted copy added (``ghost_rate``), the
+    contrails widened (``max_dilation``), a random shift (``max_shift``), a Gaussian blur
+    (``max_blur_sigma``) and a scaling of the values (``min_scale``).
+
+    Parameters
+    ----------
+    empty_rate
+        Probability that the whole memory is zeros (a sequence start, or a lost memory).
+    drop_rate
+        Probability that each contrail (connected region of the memory above zero) is removed.
+    max_shift
+        The memory moves by a random whole number of pixels in ``[-max_shift, max_shift]`` along
+        each axis (contrails drift between frames); zeros enter at the edges.
+    max_blur_sigma
+        Gaussian blur with a sigma drawn uniformly in ``[0, max_blur_sigma]`` pixels.
+    min_scale
+        The values are multiplied by a factor drawn uniformly in ``[min_scale, 1]``.
+    ghost_rate
+        Probability of adding a false copy of the memory, shifted by ``ghost_shift`` pixels in a
+        random direction: contrails the image does not show, so the model learns to check the
+        memory against the image instead of copying it. ``0`` (default) adds none.
+    ghost_shift
+        ``(min, max)`` distance of the false copy, in pixels.
+    max_dilation
+        The contrails are widened by a radius drawn in ``[0, max_dilation]`` pixels (maximum
+        filter), so the model learns to bring a spread memory back to the contrail. ``0``
+        (default) never widens.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    empty_rate: Annotated[float, Field(ge=0.0, le=1.0)] = 0.25
+    drop_rate: Annotated[float, Field(ge=0.0, le=1.0)] = 0.2
+    max_shift: Annotated[int, Field(ge=0)] = 8
+    max_blur_sigma: Annotated[float, Field(ge=0.0)] = 1.5
+    min_scale: Annotated[float, Field(gt=0.0, le=1.0)] = 0.6
+    ghost_rate: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    ghost_shift: tuple[Annotated[int, Field(ge=1)], Annotated[int, Field(ge=1)]] = (16, 64)
+    max_dilation: Annotated[int, Field(ge=0)] = 0
+
+    @model_validator(mode="after")
+    def _ghost_shift_is_a_range(self) -> Self:
+        """Reject a ``ghost_shift`` whose minimum exceeds its maximum."""
+        if self.ghost_shift[0] > self.ghost_shift[1]:
+            msg = f"ghost_shift must be (min, max) with min <= max, got {self.ghost_shift}"
+            raise ValueError(msg)
+        return self
+
+
 class SegmentationDataConfig(DatasetConfig):
     """Complete segmentation data pipeline configuration.
 
@@ -72,10 +126,39 @@ class SegmentationDataConfig(DatasetConfig):
         soft-label training.
     image_size
         Expected spatial size of images (height and width).
-    batch_size
-        Batch size for the DataLoader (not used by the Dataset itself).
-    num_workers
-        Number of DataLoader workers (not used by the Dataset itself).
+    crop_size
+        Side of the square window the model sees, in native pixels. Set it for scenes larger
+        than the training window: training reads one random crop per scene and item, validation
+        and test read the non-overlapping tiles covering each scene (the last row/column of
+        tiles is moved back to end at the scene edge). ``None`` (default) uses whole scenes.
+    neighbour_frames
+        ``k`` frames before and after each scene are stacked with it, giving
+        ``3*(2k+1)`` channels in time order; needs ``metadata/neighbours.json`` (see
+        :func:`deepcontrail.core.contract.read_neighbours`), and missing neighbours repeat the
+        nearest frame. Default 0 keeps the plain 3-channel image.
+    memory_prior
+        The track-memory channel appended after the image channels (for a model with
+        ``track_memory``). ``"none"`` (default): no extra channel. ``"labels"``: the previous
+        frame's label at the same window (the soft label with ``mask_type: probability``, the
+        consensus mask otherwise), zeros at a sequence start; needs ``metadata/neighbours.json``.
+        ``"empty"``: zeros; validation and test use it during training, so no label of the
+        previous frame leaks into model selection. ``"feed"``: zeros in the data, which the
+        training module replaces by its own prediction for the same window of the previous frame
+        (validation in time order, as at inference); each item also returns its index and its
+        previous frame's index (``-1`` at a sequence start), and ``feed_batches`` orders them.
+    memory_corruption
+        With ``memory_prior: labels``, the training-time corruption of the memory (see
+        ``MemoryCorruptionConfig``); ``None`` keeps the clean previous label.
+    memory_validation
+        For a training config with a memory: what validation feeds the model during training.
+        ``"empty"`` (default): an empty memory. ``"feed"``: the model's own prediction for the
+        previous frame, items in time order, as at inference, so the checkpoint is chosen on the
+        way the model is used. The test split is scored the same way, so the threshold chosen on
+        validation applies to it.
+    prefetch_factor
+        Batches each DataLoader worker keeps ready (needs ``num_workers > 0``). ``None`` (default)
+        keeps PyTorch's default (2). Lower it for wide inputs (many stacked frames): the prepared
+        batches sit in shared memory (``/dev/shm``), which is small on shared machines.
     augmentation
         Augmentation config for training, or ``None`` for no augmentation.
     normalize
@@ -88,7 +171,37 @@ class SegmentationDataConfig(DatasetConfig):
 
     mask_type: Literal["binary", "probability"] = "binary"
     image_size: Annotated[int, Field(gt=0)] = 256
+    crop_size: Annotated[int, Field(gt=0)] | None = None
+    neighbour_frames: Annotated[int, Field(ge=0)] = 0
+    memory_prior: Literal["none", "labels", "empty", "feed"] = "none"
+    memory_corruption: MemoryCorruptionConfig | None = None
+    memory_validation: Literal["empty", "feed"] = "empty"
     batch_size: Annotated[int, Field(gt=0)] = 16
     num_workers: Annotated[int, Field(ge=0)] = 4
+    prefetch_factor: Annotated[int, Field(ge=1)] | None = None
     augmentation: AugmentationConfig | None = None
     normalize: NormalizeConfig = NormalizeConfig()
+
+    @model_validator(mode="after")
+    def _prefetch_needs_workers(self) -> Self:
+        """PyTorch only prefetches with workers."""
+        if self.prefetch_factor is not None and self.num_workers == 0:
+            raise ValueError("prefetch_factor needs num_workers > 0")
+        return self
+
+    @model_validator(mode="after")
+    def _memory_validation_needs_a_memory(self) -> Self:
+        """Reject a fed validation memory for a model without a memory."""
+        if self.memory_validation == "feed" and self.memory_prior == "none":
+            raise ValueError(
+                'memory_validation: "feed" needs a memory (memory_prior other than "none")'
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _memory_corruption_needs_labels(self) -> Self:
+        """Reject a memory corruption without a label memory to corrupt."""
+        if self.memory_corruption is not None and self.memory_prior != "labels":
+            msg = 'memory_corruption needs memory_prior: "labels"'
+            raise ValueError(msg)
+        return self

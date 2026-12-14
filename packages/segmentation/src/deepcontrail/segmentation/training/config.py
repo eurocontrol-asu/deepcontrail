@@ -45,6 +45,19 @@ class TrainingConfig(BaseModel):
     logger
         Where Lightning logs metrics: ``"csv"`` (default, no extra package) or
         ``"mlflow"`` (extra ``deepcontrail-segmentation[mlflow]``).
+    init_from
+        Weights to start from instead of the encoder's ImageNet weights: a pretrained bundle
+        (a local folder or a Hugging Face repo id, as accepted by ``load_pretrained``) or a
+        Lightning ``.ckpt`` file of this package. The architecture in ``model`` must match;
+        weights load strictly.
+    init_revision
+        Hub revision (tag, branch or commit) when ``init_from`` is a repo id.
+    gradient_checkpointing
+        Recompute the encoder's activations during the backward pass instead of storing them:
+        the same gradients for much less GPU memory, at about 20% more time (Unet++ CAFormer-B36,
+        batch 32 at 512 px: 89.6 GiB -> 22.3 GiB). Needs a timm encoder (``tu-...``) whose stages
+        support it (CAFormer, ConvNeXt, Swin, ...); with any other encoder the run refuses to start.
+        ``False`` (default) stores the activations, unchanged.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -59,6 +72,9 @@ class TrainingConfig(BaseModel):
     precision: str = "32-true"
     gradient_clip_val: float | None = None
     logger: Literal["csv", "mlflow"] = "csv"
+    init_from: str | None = None
+    init_revision: str | None = None
+    gradient_checkpointing: bool = False
 
     @model_validator(mode="after")
     def _check_warmup(self) -> TrainingConfig:
@@ -68,6 +84,13 @@ class TrainingConfig(BaseModel):
                 f"warmup_epochs ({self.warmup_epochs}) must be smaller than epochs ({self.epochs})"
             )
             raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _check_init_revision(self) -> TrainingConfig:
+        """Require ``init_from`` whenever ``init_revision`` is given."""
+        if self.init_revision is not None and self.init_from is None:
+            raise ValueError("init_revision needs init_from")
         return self
 
     @classmethod
@@ -168,13 +191,26 @@ def load_configs(
         training_raw["scheduler_interval"] = args.scheduler_interval
 
     train_data_cfg = SegmentationDataConfig.from_dict(data_raw)
-    no_aug = {**train_data_cfg.model_dump(), "augmentation": None}
+    # Validation and test never see a label of the previous frame: their track memory is empty, so
+    # no label leaks into selection (the final, sequential eval feeds the model's own maps).
+    has_memory = train_data_cfg.memory_prior != "none"
+    memory = "empty" if has_memory else "none"
+    # Validation can instead feed the model its own previous prediction (memory_validation: feed).
+    val_memory = train_data_cfg.memory_validation if has_memory else "none"
+    no_aug = {
+        **train_data_cfg.model_dump(),
+        "augmentation": None,
+        "memory_prior": memory,
+        "memory_corruption": None,
+    }
     # Evaluation always uses the strict consensus ground truth ("binary").
     val_data_cfg = SegmentationDataConfig.from_dict(
-        {**no_aug, "split": "val", "mask_type": "binary"}
+        {**no_aug, "memory_prior": val_memory, "split": "val", "mask_type": "binary"}
     )
+    # Test is scored like validation, with the same memory (the model's own maps, fed in time
+    # order, when memory_validation is feed), so the threshold chosen on validation applies to it.
     test_data_cfg = SegmentationDataConfig.from_dict(
-        {**no_aug, "split": "test", "fold": None, "mask_type": "binary"}
+        {**no_aug, "memory_prior": val_memory, "split": "test", "fold": None, "mask_type": "binary"}
     )
     model_cfg = ModelConfig.from_dict(model_raw)
     loss_cfg = LossConfig.from_dict(loss_raw)

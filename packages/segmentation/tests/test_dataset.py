@@ -10,7 +10,10 @@ import numpy as np
 import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+    from deepcontrail.segmentation.config import SegmentationDataConfig
 
 _SYNTH_SIZE = 16
 
@@ -120,7 +123,7 @@ def _add_scene(root: Path, stem: str, *, with_mask: bool) -> None:
         write_mask(root / "semantic_masks" / "train" / f"{stem}.png", mask)
 
 
-def test_init_loads_suffix_like_ids_when_no_context_frames_are_declared(synthetic_root: Path):
+def test_init_loads_suffix_like_ids_when_no_neighbour_frames_are_declared(synthetic_root: Path):
     from deepcontrail.segmentation.config import SegmentationDataConfig
     from deepcontrail.segmentation.dataset import SegmentationDataset
 
@@ -1031,3 +1034,684 @@ def test_dataloader_workers_draw_different_augmentations(tmp_path: Path):
     assert ops[0::2] != ops[1::2], (
         f"each worker must draw its own augmentations, not replay the other's: {ops}"
     )
+
+
+# ---------------------------------------------------------------------------
+# val_ids: an explicit validation list
+# ---------------------------------------------------------------------------
+
+
+def test_dataset_val_ids_selects_listed_scenes(synthetic_root: Path):
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    listed = ["train_000002", "train_000004"]
+    (synthetic_root / "val_scenes.txt").write_text("\n".join(listed) + "\n")
+
+    train_ds = SegmentationDataset(
+        SegmentationDataConfig(
+            false_color=RECIPE,
+            root=str(synthetic_root),
+            split="train",
+            image_size=_SYNTH_SIZE,
+            val_ids="val_scenes.txt",
+        )
+    )
+    val_ds = SegmentationDataset(
+        SegmentationDataConfig(
+            false_color=RECIPE,
+            root=str(synthetic_root),
+            split="val",
+            image_size=_SYNTH_SIZE,
+            val_ids="val_scenes.txt",
+        )
+    )
+
+    assert val_ds.stems == listed, "val is exactly the listed scenes, sorted"
+    assert set(train_ds.stems) == {f"train_{i:06d}" for i in range(1, 6)} - set(listed), (
+        "train is the complement of the listed validation scenes"
+    )
+
+
+# ---------------------------------------------------------------------------
+# crop_size: crops for training, tiles for validation/test
+# ---------------------------------------------------------------------------
+
+
+def test_dataset_without_crop_size_is_unchanged(scene_dataset: Callable[..., Path]):
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    root = scene_dataset(n_scenes=4, size=8, split="test")
+    cfg = SegmentationDataConfig(false_color=RECIPE, root=str(root), split="test", image_size=8)
+    ds = SegmentationDataset(cfg)
+
+    assert ds.scene_size == 8, "scene_size is the full scene side"
+    assert ds.native_size == 8, "without crop_size the native size is the scene size"
+    assert ds.native_resolution == 8
+    assert len(ds) == 4, "without crop_size the count is the number of scenes"
+    assert ds._tiles == [], "no tiles are built without crop_size"
+
+
+def test_dataset_crop_size_sets_native_size_to_the_crop(scene_dataset: Callable[..., Path]):
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    root = scene_dataset(n_scenes=2, size=16, split="train")
+    cfg = SegmentationDataConfig(
+        false_color=RECIPE, root=str(root), split="train", image_size=8, crop_size=8
+    )
+    ds = SegmentationDataset(cfg)
+
+    assert ds.scene_size == 16, "scene_size stays the full scene side"
+    assert ds.native_size == 8, "native_size becomes the crop size"
+    assert ds.native_resolution == 8
+
+
+def test_dataset_crop_size_larger_than_scene_raises(scene_dataset: Callable[..., Path]):
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    root = scene_dataset(n_scenes=2, size=8, split="train")
+    cfg = SegmentationDataConfig(
+        false_color=RECIPE, root=str(root), split="train", image_size=8, crop_size=16
+    )
+
+    with pytest.raises(ValueError, match="larger than the scenes"):
+        SegmentationDataset(cfg)
+
+
+def test_dataset_train_items_are_crops_of_the_crop_size(scene_dataset: Callable[..., Path]):
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    root = scene_dataset(n_scenes=3, size=16, split="train")
+    cfg = SegmentationDataConfig(
+        false_color=RECIPE, root=str(root), split="train", image_size=8, crop_size=8
+    )
+    ds = SegmentationDataset(cfg)
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        image, mask = ds[0]
+
+    assert image.shape == (8, 8, 3), "a training item is a crop of crop_size, HWC"
+    assert mask.shape == (8, 8), "the crop mask matches the crop size"
+
+
+def test_dataset_train_crop_matches_the_same_window_of_the_scene(
+    scene_dataset: Callable[..., Path],
+):
+    from deepcontrail.core.false_color import false_color_from_spectral
+    from deepcontrail.core.readers import binarize_mask
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    from .conftest import write_mask
+
+    scene, crop = 16, 8
+    full_mask = np.random.RandomState(123).choice([0, 255], size=(scene, scene)).astype(np.uint8)
+    # Several identical controlled scenes so the train split (which holds some stems back for
+    # validation) still has one, and ds[0] loads a scene with the content checked below.
+    root = scene_dataset(n_scenes=3, size=scene, split="train")
+    # Bands encode the (row, col) position so every window of the composite is unique:
+    # the blue channel ramps across columns, the red channel across rows.
+    rr, cc = np.mgrid[0:scene, 0:scene]
+    ir_105 = (243 + 60 * cc / 15).astype(np.float32)
+    ir_123 = (ir_105 - 4 + 6 * rr / 15).astype(np.float32)
+    ir_87 = (ir_105 - 0.5).astype(np.float32)
+    bands = np.stack([ir_87, ir_105, ir_123], axis=-1)  # manifest order: ir_87, ir_105, ir_123
+
+    cfg = SegmentationDataConfig(
+        false_color=RECIPE, root=str(root), split="train", image_size=crop, crop_size=crop, seed=11
+    )
+    ds = SegmentationDataset(cfg)
+    for stem in ds.stems:
+        np.save(root / "spectral_bands" / "train" / f"{stem}.npy", bands)
+        write_mask(root / "semantic_masks" / "train" / f"{stem}.png", full_mask)
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        image, mask = ds[0]
+
+    full_image = false_color_from_spectral(bands, cfg.false_color, ds.manifest)
+    binarized = binarize_mask(full_mask)
+    matches = [
+        (r0, c0)
+        for r0 in range(scene - crop + 1)
+        for c0 in range(scene - crop + 1)
+        if np.array_equal(image, full_image[r0 : r0 + crop, c0 : c0 + crop])
+        and np.array_equal(mask, binarized[r0 : r0 + crop, c0 : c0 + crop])
+    ]
+    assert matches, "the returned crop must be a real window of the scene (image and mask)"
+    assert len(matches) == 1, f"the unique image window must pinpoint one origin, got {matches}"
+
+
+def test_dataset_val_items_are_the_tiles_of_each_scene(scene_dataset: Callable[..., Path]):
+    from deepcontrail.core.readers import binarize_mask, load_mask
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    from .conftest import write_mask
+
+    scene, crop = 8, 4
+    root = scene_dataset(n_scenes=2, size=scene, split="test")
+    quadrants = {
+        "test_000001": (slice(0, 4), slice(0, 4)),
+        "test_000002": (slice(4, 8), slice(4, 8)),
+    }
+    for stem, quad in quadrants.items():
+        mask = np.zeros((scene, scene), np.uint8)
+        mask[quad[0], quad[1]] = 255
+        write_mask(root / "semantic_masks" / "test" / f"{stem}.png", mask)
+
+    cfg = SegmentationDataConfig(
+        false_color=RECIPE, root=str(root), split="test", image_size=crop, crop_size=crop
+    )
+    ds = SegmentationDataset(cfg)
+
+    assert len(ds) == 4 * 2, "each 8x8 scene contributes 4 tiles of size 4"
+    assert ds.stems == ["test_000001", "test_000002"], "tiles keep stems in scene order"
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        for k, stem in enumerate(ds.stems):
+            tiles = [ds[k * 4 + j][0] for j in range(4)]  # numpy HWC crops, in tile order
+            masks = [
+                binarize_mask(load_mask(root / "semantic_masks" / "test" / f"{stem}.png"))[
+                    r0 : r0 + crop, c0 : c0 + crop
+                ]
+                for (r0, c0) in [(0, 0), (0, crop), (crop, 0), (crop, crop)]
+            ]
+            rebuilt = np.block([[masks[0], masks[1]], [masks[2], masks[3]]])
+            assert tiles[0].shape[:2] == (crop, crop), "each tile is crop_size square"
+            assert np.array_equal(
+                rebuilt,
+                binarize_mask(load_mask(root / "semantic_masks" / "test" / f"{stem}.png")),
+            ), f"the 4 tiles of {stem} must rebuild its scene mask"
+
+
+def test_dataset_crops_are_reproducible_with_the_same_seed(scene_dataset: Callable[..., Path]):
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    root = scene_dataset(n_scenes=3, size=16, split="train")
+    cfg = SegmentationDataConfig(
+        false_color=RECIPE, root=str(root), split="train", image_size=8, crop_size=8, seed=99
+    )
+
+    ds1 = SegmentationDataset(cfg)
+    ds2 = SegmentationDataset(cfg)
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        img1, mask1 = ds1[0]
+        img2, mask2 = ds2[0]
+
+    assert np.array_equal(img1, img2), "the same seed must draw the same crop"
+    assert np.array_equal(mask1, mask2), "the same crop carries the same mask window"
+
+
+# ---------------------------------------------------------------------------
+# neighbour_frames: stack the neighbouring frames of a scene in time
+# ---------------------------------------------------------------------------
+
+
+def _context_neighbours(stems: list[str]) -> dict[str, dict[str, str | None]]:
+    """prev/next links for one sequence of consecutive ``stems`` (null at each end)."""
+    return {
+        stem: {
+            "prev": stems[i - 1] if i > 0 else None,
+            "next": stems[i + 1] if i < len(stems) - 1 else None,
+        }
+        for i, stem in enumerate(stems)
+    }
+
+
+def _build_context_root(
+    tmp_path: Path,
+    *,
+    stems: list[str],
+    mask_on: set[str] | None = None,
+    split: str = "test",
+) -> Path:
+    """Write a one-sequence dataset with distinct per-scene bands and its ``neighbours.json``.
+
+    Each scene's bands are a constant level ``243 + 30 * i`` so its composite is distinct per
+    scene (the stacked channels are identifiable). ``mask_on`` names the scenes whose consensus
+    mask is drawn (value 255), so the centre scene's mask can be told apart from its neighbours'.
+    """
+    import json
+
+    from .conftest import write_mask, write_metadata
+
+    root = tmp_path
+    write_metadata(root)
+    (root / "spectral_bands" / split).mkdir(parents=True, exist_ok=True)
+    (root / "semantic_masks" / split).mkdir(parents=True, exist_ok=True)
+    for i, stem in enumerate(stems):
+        bands = np.full((_SYNTH_SIZE, _SYNTH_SIZE, 3), 243.0 + 30.0 * i, dtype=np.float32)
+        np.save(root / "spectral_bands" / split / f"{stem}.npy", bands)
+        on = 255 if stem in (mask_on or set()) else 0
+        write_mask(
+            root / "semantic_masks" / split / f"{stem}.png",
+            np.full((_SYNTH_SIZE, _SYNTH_SIZE), on, np.uint8),
+        )
+    (root / "metadata" / "neighbours.json").write_text(json.dumps(_context_neighbours(stems)))
+    return root
+
+
+def _context_config(root: Path, **overrides: object) -> SegmentationDataConfig:
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+
+    defaults: dict[str, object] = {
+        "false_color": RECIPE,
+        "root": str(root),
+        "split": "test",
+        "image_size": _SYNTH_SIZE,
+    }
+    defaults.update(overrides)  # an override (e.g. image_size) wins over the default
+    return SegmentationDataConfig(**defaults)
+
+
+def test_neighbour_frames_stacks_three_consecutive_scenes_in_time_order(tmp_path: Path):
+    from deepcontrail.core.false_color import false_color_from_spectral
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems, mask_on={"seq_001"})
+    ds = SegmentationDataset(_context_config(root, neighbour_frames=1))
+
+    def composite(stem: str) -> np.ndarray:
+        bands = np.load(root / "spectral_bands" / "test" / f"{stem}.npy")
+        return false_color_from_spectral(bands, ds.config.false_color, ds.manifest)
+
+    # the three per-scene composites are distinct, so the channel order below is meaningful
+    assert not np.array_equal(composite(stems[0]), composite(stems[1]))
+    assert not np.array_equal(composite(stems[1]), composite(stems[2]))
+
+    # without torch the item is a float32 HWC array, so the stacked channels index on the last axis
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        middle_image, middle_mask = ds[1]  # centre scene seq_001, a middle frame
+        assert middle_image.shape == (_SYNTH_SIZE, _SYNTH_SIZE, 9), (
+            "k=1 stacks 3*(2*1+1) = 9 channels"
+        )
+        np.testing.assert_array_equal(middle_image[..., 0:3], composite(stems[0]), err_msg="prev")
+        np.testing.assert_array_equal(middle_image[..., 3:6], composite(stems[1]), err_msg="centre")
+        np.testing.assert_array_equal(middle_image[..., 6:9], composite(stems[2]), err_msg="next")
+        assert middle_mask.mean() == 1.0, (
+            "the mask is the CENTRE scene's (seq_001 is drawn), not the neighbours' masks"
+        )
+
+        start_image, start_mask = ds[0]  # centre scene seq_000, a sequence start
+        assert start_image.shape == (_SYNTH_SIZE, _SYNTH_SIZE, 9)
+        np.testing.assert_array_equal(
+            start_image[..., 0:3],
+            start_image[..., 3:6],
+            "at a sequence start there is no prev, so the centre repeats itself",
+        )
+        np.testing.assert_array_equal(
+            start_image[..., 6:9], composite(stems[1]), err_msg="next frame"
+        )
+        assert start_mask.mean() == 0.0, "the start scene seq_000 has no drawn pixels"
+
+
+def test_neighbour_frames_missing_neighbours_json_raises(tmp_path: Path):
+    from deepcontrail.core.contract import DatasetContractError
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems)
+    (root / "metadata" / "neighbours.json").unlink()
+
+    with pytest.raises(DatasetContractError, match="neighbours\\.json"):
+        SegmentationDataset(_context_config(root, neighbour_frames=1))
+
+
+def test_neighbour_frames_zero_keeps_the_three_channels(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems)
+    ds = SegmentationDataset(_context_config(root, neighbour_frames=0))
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        image, _mask = ds[0]
+
+    assert image.shape == (_SYNTH_SIZE, _SYNTH_SIZE, 3), (
+        "neighbour_frames=0 keeps the plain 3-channel image, today's behaviour"
+    )
+
+
+def test_neighbour_frames_crops_use_the_same_window_for_all_frames(tmp_path: Path):
+    from deepcontrail.core.false_color import false_color_from_spectral
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    scene, crop = 16, 8
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems)
+    # Bands encode the (row, col) position plus a per-scene offset, so every window and every
+    # scene is unique: a check at one origin proves both the window and the frame identity.
+    rr, cc = np.mgrid[0:scene, 0:scene]
+    for i, stem in enumerate(stems):
+        ir_105 = (243 + 60 * cc / (scene - 1) + 10 * i).astype(np.float32)
+        ir_123 = (ir_105 - 4 + 6 * rr / (scene - 1)).astype(np.float32)
+        ir_87 = (ir_105 - 0.5).astype(np.float32)
+        np.save(
+            root / "spectral_bands" / "test" / f"{stem}.npy",
+            np.stack([ir_87, ir_105, ir_123], axis=-1),
+        )
+
+    ds = SegmentationDataset(
+        _context_config(root, neighbour_frames=1, crop_size=crop, image_size=crop)
+    )
+
+    def composite(stem: str) -> np.ndarray:
+        bands = np.load(root / "spectral_bands" / "test" / f"{stem}.npy")
+        return false_color_from_spectral(bands, ds.config.false_color, ds.manifest)
+
+    # tiles: stem index 1 (seq_001, the middle frame) at origin (0, 0) is the 5th item. Without
+    # torch the item is a float32 HWC array, so the stacked channels index on the last axis.
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        image, _mask = ds[4]
+        assert image.shape == (crop, crop, 9), "each tiled item still stacks 9 channels"
+        for group, stem in enumerate((stems[0], stems[1], stems[2])):
+            np.testing.assert_array_equal(
+                image[..., group * 3 : group * 3 + 3],
+                composite(stem)[0:crop, 0:crop],
+                err_msg=f"frame {stem} uses the same (0,0) window as the centre scene",
+            )
+
+
+# ---------------------------------------------------------------------------
+# track memory: the previous frame's label, appended as the last channel
+# ---------------------------------------------------------------------------
+
+
+def test_memory_labels_is_the_previous_frame_label(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems, mask_on={"seq_000"})
+    ds = SegmentationDataset(_context_config(root, memory_prior="labels"))
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        middle_image, _mask = ds[1]  # centre seq_001, whose prev seq_000 is drawn
+        assert middle_image.shape == (_SYNTH_SIZE, _SYNTH_SIZE, 4), (
+            "one extra channel, the memory, after the 3 image channels"
+        )
+        assert (middle_image[..., 3] == 1.0).all(), (
+            "the memory is the previous frame's label (seq_000 is drawn → all ones)"
+        )
+
+        start_image, _ = ds[0]  # sequence start: no previous frame
+        assert (start_image[..., 3] == 0.0).all(), "a sequence start gets an empty memory"
+
+        end_image, _ = ds[2]  # centre seq_002, whose prev seq_001 is not drawn
+        assert (end_image[..., 3] == 0.0).all(), (
+            "the previous frame seq_001 has no drawn pixels, so the memory is zero"
+        )
+
+
+def test_memory_empty_gives_a_zero_channel(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems, mask_on={"seq_000"})
+    ds = SegmentationDataset(_context_config(root, memory_prior="empty"))
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        image, _mask = ds[1]
+        assert image.shape == (_SYNTH_SIZE, _SYNTH_SIZE, 4), "the empty memory is still a channel"
+        assert (image[..., 3] == 0.0).all(), "memory_prior=empty is zeros even when a label exists"
+
+
+def test_memory_none_keeps_the_image_channels(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems, mask_on={"seq_000"})
+    ds = SegmentationDataset(_context_config(root))  # memory_prior defaults to "none"
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        image, _mask = ds[1]
+        assert image.shape == (_SYNTH_SIZE, _SYNTH_SIZE, 3), (
+            "memory_prior=none adds no channel, today's behaviour"
+        )
+
+
+def test_memory_comes_after_the_temporal_stack(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems, mask_on={"seq_000"})
+    ds_mem = SegmentationDataset(_context_config(root, neighbour_frames=1, memory_prior="labels"))
+    ds_nomem = SegmentationDataset(_context_config(root, neighbour_frames=1))
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        mem_image, _ = ds_mem[1]
+        nomem_image, _ = ds_nomem[1]
+        assert mem_image.shape == (_SYNTH_SIZE, _SYNTH_SIZE, 10), (
+            "the memory is appended AFTER the 3*(2*1+1)=9 temporal channels"
+        )
+        assert (mem_image[..., 9] == 1.0).all(), "the last channel is the previous frame's label"
+        np.testing.assert_array_equal(
+            mem_image[..., 0:9], nomem_image, err_msg="the image channels are unchanged by memory"
+        )
+
+
+def test_memory_labels_without_neighbours_raises(tmp_path: Path):
+    from deepcontrail.core.contract import DatasetContractError
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems)
+    (root / "metadata" / "neighbours.json").unlink()
+
+    with pytest.raises(DatasetContractError, match="neighbours"):
+        SegmentationDataset(_context_config(root, memory_prior="labels"))
+
+
+def test_memory_follows_the_spatial_augmentation(tmp_path: Path):
+    from deepcontrail.segmentation.config import AugmentationConfig
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    from .conftest import write_mask
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems, mask_on={"seq_000"})
+    # seq_000's mask: the LEFT half drawn. Its flip (applied to image, mask AND memory alike)
+    # puts the drawn half on the RIGHT, which is what the memory channel of seq_001 must show.
+    left_drawn = np.zeros((_SYNTH_SIZE, _SYNTH_SIZE), np.uint8)
+    left_drawn[:, 0 : _SYNTH_SIZE // 2] = 255
+    write_mask(root / "semantic_masks" / "test" / "seq_000.png", left_drawn)
+
+    ds = SegmentationDataset(
+        _context_config(
+            root,
+            memory_prior="labels",
+            augmentation=AugmentationConfig(
+                horizontal_flip=1.0, vertical_flip=0.0, random_rotate_90=0.0
+            ),
+        )
+    )
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        image, _mask = ds[1]  # centre seq_001, memory = flipped seq_000
+        right_half = image[..., 3][:, _SYNTH_SIZE // 2 :]
+        left_half = image[..., 3][:, 0 : _SYNTH_SIZE // 2]
+        assert (right_half == 1.0).all(), "the memory follows the horizontal flip (right half)"
+        assert (left_half == 0.0).all(), "the memory follows the horizontal flip (left half)"
+
+
+def test_memory_is_appended_unnormalised_with_torch(tmp_path: Path):
+    import torch
+
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems, mask_on={"seq_000"})
+    ds = SegmentationDataset(_context_config(root, memory_prior="labels"))
+
+    image, _mask = ds[1]  # with torch: (C, H, W)
+    assert image.shape == (4, _SYNTH_SIZE, _SYNTH_SIZE), (
+        "with torch the memory is the last channel, CHW"
+    )
+    assert torch.is_tensor(image)
+    assert torch.all(image[3] == 1.0), "the memory is appended unnormalised, exactly 1.0"
+
+
+def test_memory_corruption_needs_label_memory():
+    from pydantic import ValidationError
+
+    from deepcontrail.segmentation.config import MemoryCorruptionConfig, SegmentationDataConfig
+
+    with pytest.raises(ValidationError, match="memory_corruption"):
+        SegmentationDataConfig(
+            false_color=RECIPE,
+            root="/tmp/fake",
+            memory_prior="empty",  # a non-label memory has nothing to corrupt
+            memory_corruption=MemoryCorruptionConfig(),
+        )
+
+
+# --- validation with a fed memory (memory_prior "feed") ---------------------------------
+
+
+def test_memory_feed_returns_the_item_and_its_previous_frame_item(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems, mask_on={"seq_000"})
+    ds = SegmentationDataset(_context_config(root, memory_prior="feed"))
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        image, _, index, prev = ds[1]
+        _, _, _, start_prev = ds[0]
+
+    assert image.shape[-1] == 4, "the image keeps its memory channel"
+    assert (image[..., 3] == 0).all(), "the data gives zeros; the module feeds its own prediction"
+    assert (index, prev) == (1, 0), "seq_001's previous frame is item 0 (seq_000)"
+    assert start_prev == -1, "a sequence start has no previous item"
+
+
+def test_memory_feed_links_the_same_tile_of_the_previous_frame(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = ["seq_000", "seq_001", "seq_002"]
+    root = _build_context_root(tmp_path, stems=stems)
+    ds = SegmentationDataset(
+        _context_config(
+            root, memory_prior="feed", crop_size=_SYNTH_SIZE // 2, image_size=_SYNTH_SIZE // 2
+        )
+    )
+
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        links = [ds[k][2:] for k in range(len(ds))]
+
+    assert len(links) == 12, "3 scenes x 4 tiles"
+    for k, (index, prev) in enumerate(links):
+        assert index == k
+        assert prev == (k - 4 if k >= 4 else -1), "the same tile of the previous scene, or none"
+
+
+def test_memory_feed_batches_put_every_item_after_its_previous_frame(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    stems = [f"seq_{i:03d}" for i in range(5)]
+    root = _build_context_root(tmp_path, stems=stems)
+    ds = SegmentationDataset(_context_config(root, memory_prior="feed"))
+
+    batches = ds.feed_batches(2)
+
+    batch_of = {k: b for b, items in enumerate(batches) for k in items}
+    assert sorted(batch_of) == list(range(len(ds))), "every item exactly once"
+    with mock.patch.dict("sys.modules", {"torch": None}):
+        for k in range(len(ds)):
+            prev = ds[k][3]
+            if prev >= 0:
+                assert batch_of[prev] < batch_of[k], (
+                    "a previous frame is predicted in an earlier batch"
+                )
+
+
+def test_memory_feed_batches_need_the_feed_mode(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+
+    root = _build_context_root(tmp_path, stems=["seq_000", "seq_001"])
+    ds = SegmentationDataset(_context_config(root, memory_prior="empty"))
+
+    with pytest.raises(ValueError, match="feed"):
+        ds.feed_batches(2)
+
+
+def test_build_dataloaders_orders_a_fed_validation_in_time(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+    from deepcontrail.segmentation.training.run import build_dataloaders
+
+    stems = [f"seq_{i:03d}" for i in range(6)]
+    root = _build_context_root(tmp_path, stems=stems, split="train")
+    (root / "val_ids.txt").write_text("seq_003\nseq_004\nseq_005\n")
+    common = {"split": "train", "val_ids": "val_ids.txt", "batch_size": 2, "num_workers": 0}
+    train_cfg = _context_config(root, memory_prior="labels", **common)
+    val_cfg = _context_config(root, memory_prior="feed", **{**common, "split": "val"})
+
+    _, val_loader = build_dataloaders(train_cfg, val_cfg)
+
+    assert list(val_loader.batch_sampler) == SegmentationDataset(val_cfg).feed_batches(2), (
+        "a fed validation goes through its items in time order"
+    )
+
+
+def test_build_eval_loader_orders_a_fed_test_split_in_time(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+    from deepcontrail.segmentation.training.run import build_eval_loader
+
+    stems = [f"seq_{i:03d}" for i in range(6)]
+    root = _build_context_root(tmp_path, stems=stems, split="test")
+    cfg = _context_config(root, memory_prior="feed", split="test", batch_size=2, num_workers=0)
+    dataset = SegmentationDataset(cfg)
+
+    loader = build_eval_loader(dataset, cfg)
+
+    assert list(loader.batch_sampler) == dataset.feed_batches(2), (  # type: ignore[arg-type]
+        "a fed test split goes through its items in time order, as the fed validation does"
+    )
+
+
+def test_build_eval_loader_without_a_fed_memory_keeps_plain_ordered_batches(tmp_path: Path):
+    from deepcontrail.segmentation.dataset import SegmentationDataset
+    from deepcontrail.segmentation.training.run import build_eval_loader
+
+    stems = [f"seq_{i:03d}" for i in range(5)]
+    root = _build_context_root(tmp_path, stems=stems, split="test")
+    cfg = _context_config(root, memory_prior="empty", split="test", batch_size=2, num_workers=0)
+
+    loader = build_eval_loader(SegmentationDataset(cfg), cfg)
+
+    assert list(loader.batch_sampler) == [[0, 1], [2, 3], [4]], (  # type: ignore[arg-type]
+        "without a fed memory, batches are the items in order, the last one partial"
+    )
+
+
+# --- DataLoader prefetching -------------------------------------------------------------
+
+
+def test_build_dataloaders_passes_the_prefetch_factor(tmp_path: Path):
+    """prefetch_factor bounds the batches each worker keeps ready (shared memory on wide inputs)."""
+    from deepcontrail.segmentation.training.run import build_dataloaders
+
+    stems = [f"seq_{i:03d}" for i in range(6)]
+    root = _build_context_root(tmp_path, stems=stems, split="train")
+    (root / "val_ids.txt").write_text("seq_004\nseq_005\n")
+    common = {"val_ids": "val_ids.txt", "batch_size": 2, "num_workers": 1, "prefetch_factor": 1}
+    train_cfg = _context_config(root, split="train", **common)
+    val_cfg = _context_config(root, split="val", **common)
+
+    train_loader, val_loader = build_dataloaders(train_cfg, val_cfg)
+
+    assert train_loader.prefetch_factor == 1, "the training loader keeps one batch per worker"
+    assert val_loader.prefetch_factor == 1, "and so does the validation loader"
+
+
+def test_prefetch_factor_needs_workers():
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+
+    with pytest.raises(ValueError, match="prefetch_factor"):
+        SegmentationDataConfig(false_color=RECIPE, root="/x", num_workers=0, prefetch_factor=1)

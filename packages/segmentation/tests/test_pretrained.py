@@ -22,11 +22,17 @@ RECIPE = {
 
 
 def _config(**overrides: object):  # noqa: ANN202
-    from deepcontrail.segmentation.pretrained import PretrainedConfig
+    from deepcontrail.segmentation.pretrained import (
+        BUNDLE_FORMAT_VERSION,
+        PretrainedConfig,
+        required_format_version,
+    )
 
-    return PretrainedConfig.model_validate(
+    # A temporal/track-memory bundle is format 2; a plain GOES one stays format 1. Build with a
+    # placeholder version (a format-1 file with these fields would be refused) then set the minimum.
+    config = PretrainedConfig.model_validate(
         {
-            "format_version": 1,
+            "format_version": BUNDLE_FORMAT_VERSION,
             "model": {
                 "architecture": "Unet",
                 "encoder_name": "resnet18",
@@ -40,6 +46,7 @@ def _config(**overrides: object):  # noqa: ANN202
         }
         | overrides
     )
+    return config.model_copy(update={"format_version": required_format_version(config)})
 
 
 def _model(seed: int = 0) -> torch.nn.Module:
@@ -52,6 +59,26 @@ def _model(seed: int = 0) -> torch.nn.Module:
 def _composite(n: int | None = None, seed: int = 0) -> np.ndarray:
     shape = (16, 16, 3) if n is None else (n, 16, 16, 3)
     return np.random.RandomState(seed).uniform(0, 1, shape).astype(np.float32)
+
+
+class _ConstantLogit(torch.nn.Module):
+    """A network whose logit is the same value for every pixel, whatever the input is.
+
+    ``predict`` applies the sigmoid, so it returns the corresponding probability everywhere;
+    a larger scene then exercises the tile blend, which must return that probability exactly
+    (the tent weights sum to one).
+    """
+
+    def __init__(self, probability: float) -> None:
+        super().__init__()
+        logit = float(np.log(probability / (1.0 - probability)))
+        self.register_buffer("logit", torch.tensor(logit, dtype=torch.float32))
+        # A parameter so Pretrained.device (which reads the first weight) has one to return;
+        # it is never used, the forward pass ignores the input entirely.
+        self.probe = torch.nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.full((x.shape[0], 1, x.shape[2], x.shape[3]), self.logit, dtype=x.dtype)
 
 
 # --- bundle on disk ---------------------------------------------------------------------
@@ -243,14 +270,82 @@ def test_predict_rejects_a_composite_that_is_not_three_channels():
         predict(Pretrained(_model(), _config()), np.zeros((16, 16, 10), np.float32))
 
 
-@pytest.mark.parametrize("shape", [(32, 32, 3), (16, 24, 3), (2, 8, 8, 3)])
-def test_predict_rejects_scenes_of_another_size_than_the_training_scenes(shape):
+def test_predict_rejects_wrong_channel_count_for_context():
+    """A k=1 bundle expects 9 channels, so a plain 3-channel composite is rejected."""
     from deepcontrail.segmentation.pretrained import Pretrained, predict
 
-    composite = np.zeros(shape, dtype=np.float32)
+    pretrained = Pretrained(_model(), _config(neighbour_frames=1))
 
-    with pytest.raises(ValueError, match="16 x 16"):
-        predict(Pretrained(_model(), _config()), composite)
+    with pytest.raises(ValueError, match="9"):
+        predict(pretrained, _composite())  # (16, 16, 3), needs 9
+
+
+def test_predict_accepts_9_channels_with_context_1():
+    from deepcontrail.segmentation.models import build_model
+    from deepcontrail.segmentation.pretrained import Pretrained, predict
+
+    model_cfg = _config().model.model_copy(update={"in_channels": 9})
+    pretrained = Pretrained(build_model(model_cfg).eval(), _config(neighbour_frames=1))
+    composite = np.random.RandomState(0).uniform(0, 1, (16, 16, 9)).astype(np.float32)
+
+    probs = predict(pretrained, composite, tta=False)
+
+    assert probs.shape == (16, 16), "a 9-channel composite comes back at the composite's resolution"
+    assert probs.dtype == np.float32
+    assert probs.min() >= 0.0
+    assert probs.max() <= 1.0
+
+
+def test_pretrained_config_round_trip_keeps_neighbour_frames(tmp_path: Path):
+    from deepcontrail.segmentation.pretrained import load_pretrained, save_pretrained
+
+    save_pretrained(_model(), _config(neighbour_frames=1), tmp_path)
+
+    loaded = load_pretrained(tmp_path)
+
+    assert loaded.config.neighbour_frames == 1, (
+        "neighbour_frames must survive the bundle round trip"
+    )
+
+
+def test_save_pretrained_writes_neighbour_frames(tmp_path: Path):
+    """The saved bundle uses the new key, never the old context_frames one."""
+    from deepcontrail.segmentation.pretrained import save_pretrained
+
+    save_pretrained(_model(), _config(neighbour_frames=1), tmp_path)
+
+    text = (tmp_path / "config.json").read_text()
+    assert '"neighbour_frames"' in text, "the saved bundle records the new key"
+    assert '"context_frames"' not in text, "the saved bundle must not keep the old key"
+
+
+def test_load_pretrained_reads_the_old_context_frames_key(tmp_path: Path):
+    """A bundle exported before the rename (old context_frames key) is still read."""
+    from deepcontrail.segmentation.pretrained import load_pretrained, save_pretrained
+
+    save_pretrained(_model(), _config(neighbour_frames=1), tmp_path)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(cfg.read_text().replace('"neighbour_frames"', '"context_frames"'))
+
+    loaded = load_pretrained(tmp_path)
+
+    assert loaded.config.neighbour_frames == 1, (
+        "the pre-rename context_frames key is still read into neighbour_frames"
+    )
+
+
+def test_predict_scene_smaller_than_native_raises():
+    from deepcontrail.segmentation.pretrained import Pretrained, predict
+
+    with pytest.raises(ValueError, match="smaller than"):
+        predict(Pretrained(_model(), _config()), np.zeros((8, 8, 3), np.float32))
+
+
+def test_predict_batch_smaller_than_native_in_any_scene_raises():
+    from deepcontrail.segmentation.pretrained import Pretrained, predict
+
+    with pytest.raises(ValueError, match="smaller than"):
+        predict(Pretrained(_model(), _config()), np.zeros((2, 8, 8, 3), np.float32))
 
 
 def test_predict_rejects_an_integer_composite():
@@ -292,6 +387,108 @@ def test_predict_rejects_a_batch_size_below_one():
 
     with pytest.raises(ValueError, match="batch_size"):
         predict(Pretrained(_model(), _config()), _composite(), batch_size=0)
+
+
+# --- larger scenes: tiled and blended ---------------------------------------------------
+
+
+def test_blend_weights_are_positive_and_peak_at_the_centre():
+    from deepcontrail.segmentation.pretrained import _blend_weights
+
+    weight = _blend_weights(16)
+
+    assert weight.dtype == np.float32
+    assert weight.shape == (16, 16)
+    assert weight.min() > 0.0, "edges must still contribute, so overlapping tiles always blend"
+    centre = weight.max()
+    assert weight[8, 8] == centre, "the tile centre counts most"
+    assert weight[0, 0] < centre, "an edge counts less than the centre"
+    np.testing.assert_allclose(weight, weight.T, err_msg="tent weights are symmetric")
+    np.testing.assert_allclose(weight, weight[::-1, ::-1], err_msg="and symmetric about the centre")
+
+
+def test_predict_native_size_output_is_unchanged():
+    from deepcontrail.segmentation.pretrained import (
+        Pretrained,
+        _AtInputSize,
+        _blend_weights,
+        _prepare,
+        predict,
+    )
+
+    pretrained = Pretrained(_model(), _config())
+    composite = _composite()  # exactly native size (16 x 16)
+    probs = predict(pretrained, composite, tta=False)
+
+    # A native scene is a single tile covering itself; blending that one full-cover tile (whose
+    # tent weights normalise to one) must return the same probabilities the native path returns.
+    network = _AtInputSize(pretrained.model, (16, 16)).eval()
+    with torch.no_grad():
+        tile = torch.sigmoid(network(_prepare(composite, pretrained.config, 0.0)[None]))[
+            0, 0
+        ].numpy()
+    blended = (_blend_weights(16).astype(np.float64) * tile) / _blend_weights(16).astype(np.float64)
+
+    assert probs.shape == (16, 16)
+    np.testing.assert_allclose(probs, blended, atol=1e-6, err_msg="native size is one full tile")
+
+
+def test_predict_larger_scene_returns_its_full_size():
+    from deepcontrail.segmentation.pretrained import Pretrained, predict
+
+    composite = np.random.RandomState(0).uniform(0, 1, (40, 24, 3)).astype(np.float32)
+
+    probs = predict(Pretrained(_model(), _config()), composite)
+
+    assert probs.shape == (40, 24), "a larger scene comes back at its own size, not resized"
+    assert probs.dtype == np.float32
+    assert probs.min() >= 0.0
+    assert probs.max() <= 1.0
+
+
+def test_predict_larger_scene_of_a_constant_model_is_that_constant():
+    from deepcontrail.segmentation.pretrained import Pretrained, predict
+
+    probability = 0.7
+    model = _ConstantLogit(probability)
+    pretrained = Pretrained(model, _config())
+    composite = np.random.RandomState(0).uniform(0, 1, (40, 24, 3)).astype(np.float32)
+
+    probs = predict(pretrained, composite, tta=False)
+
+    np.testing.assert_allclose(
+        probs, probability, atol=1e-6, err_msg="blended weights sum to one, so a constant stays"
+    )
+
+
+def test_predict_tiles_match_native_predictions_where_only_one_tile_covers():
+    from deepcontrail.segmentation.pretrained import Pretrained, predict
+
+    pretrained = Pretrained(_model(), _config())
+    # native 16, scene 16 x 32: columns 0..7 are covered only by the leftmost tile.
+    composite = np.random.RandomState(1).uniform(0, 1, (16, 32, 3)).astype(np.float32)
+
+    blended = predict(pretrained, composite, tta=False)
+    left_tile = predict(pretrained, composite[:, :16], tta=False)
+
+    np.testing.assert_allclose(
+        blended[:, :8],
+        left_tile[:, :8],
+        atol=1e-6,
+        err_msg="a pixel covered by a single tile is that tile's prediction, unchanged",
+    )
+
+
+def test_predict_batch_of_larger_scenes_returns_a_batch():
+    from deepcontrail.segmentation.pretrained import Pretrained, predict
+
+    batch = np.random.RandomState(2).uniform(0, 1, (2, 40, 24, 3)).astype(np.float32)
+    pretrained = Pretrained(_model(), _config())
+
+    probs = predict(pretrained, batch, batch_size=2)
+
+    assert probs.shape == (2, 40, 24), "a batch of larger scenes comes back as a batch"
+    np.testing.assert_allclose(probs[1], predict(pretrained, batch[1]), atol=1e-6)
 
 
 def test_predict_accepts_a_float64_composite_in_range():
@@ -357,3 +554,138 @@ def test_segmentation_package_exports_the_pretrained_api():
 
     assert callable(seg.load_pretrained)
     assert callable(seg.predict)
+
+
+# --- bundle format version ----------------------------------------------------------------
+
+
+def test_required_format_version_is_1_for_a_goes_bundle_and_2_for_a_temporal_one():
+    from deepcontrail.segmentation.pretrained import required_format_version
+
+    assert required_format_version(_config()) == 1, "a plain GOES bundle stays at format 1"
+    assert required_format_version(_config(neighbour_frames=1)) == 2, (
+        "a temporal bundle needs format 2"
+    )
+
+
+def test_required_format_version_is_2_for_track_memory_and_for_nan_fill():
+    from deepcontrail.core.false_color import FalseColorConfig
+    from deepcontrail.segmentation.pretrained import required_format_version
+
+    track_memory = _config().model_copy(
+        update={"model": _config().model.model_copy(update={"track_memory": True})}
+    )
+    assert required_format_version(track_memory) == 2, "a track-memory bundle needs format 2"
+
+    nan_fill = _config(false_color=FalseColorConfig(**RECIPE, nan_fill=0.5))
+    assert required_format_version(nan_fill) == 2, "a NaN-fill bundle needs format 2"
+
+
+def test_save_pretrained_writes_format_1_for_a_goes_bundle(tmp_path: Path):
+    """A plain GOES bundle is written at format 1, still readable by the released 0.3.x."""
+    from deepcontrail.segmentation.pretrained import save_pretrained
+
+    save_pretrained(_model(), _config(), tmp_path)
+    config = json.loads((tmp_path / "config.json").read_text())
+    assert config["format_version"] == 1
+
+
+def test_save_pretrained_writes_format_2_for_a_temporal_bundle(tmp_path: Path):
+    """A temporal bundle is written at format 2, so it is not mislabelled as 0.3.x-readable."""
+    from deepcontrail.segmentation.models import ModelConfig, build_model
+    from deepcontrail.segmentation.pretrained import (
+        BUNDLE_FORMAT_VERSION,
+        PretrainedConfig,
+        required_format_version,
+        save_pretrained,
+    )
+
+    model_cfg = ModelConfig(
+        architecture="Unet",
+        encoder_name="resnet18",
+        encoder_weights=None,
+        in_channels=9,
+        temporal_fusion="features",
+    )
+    config = PretrainedConfig(
+        format_version=BUNDLE_FORMAT_VERSION,  # placeholder; set to the minimum below
+        model=model_cfg,
+        false_color=RECIPE,
+        image_size=32,
+        native_size=16,
+        neighbour_frames=1,
+    )
+    config = config.model_copy(update={"format_version": required_format_version(config)})
+    save_pretrained(build_model(model_cfg), config, tmp_path)
+    version = json.loads((tmp_path / "config.json").read_text())["format_version"]
+    assert version == 2, "a temporal bundle must be written at format 2"
+
+
+def test_a_format_1_config_with_a_format_2_field_is_rejected():
+    """A config that claims format 1 while using a format-2 field is refused, naming the field."""
+    from pydantic import ValidationError
+
+    from deepcontrail.segmentation.models import ModelConfig
+    from deepcontrail.segmentation.pretrained import PretrainedConfig
+
+    with pytest.raises(ValidationError, match="neighbour_frames"):
+        PretrainedConfig(
+            format_version=1,
+            model=ModelConfig(in_channels=9, temporal_fusion="features"),
+            false_color=RECIPE,
+            image_size=32,
+            native_size=16,
+            neighbour_frames=1,
+        )
+
+
+def test_load_pretrained_rejects_a_newer_format_with_a_clear_message(tmp_path: Path):
+    """A bundle newer than this library is refused before pydantic, with a message to upgrade."""
+    from deepcontrail.segmentation.pretrained import load_pretrained, save_pretrained
+
+    save_pretrained(_model(), _config(), tmp_path)
+    cfg = tmp_path / "config.json"
+    data = json.loads(cfg.read_text())
+    data["format_version"] = 3
+    cfg.write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match="newer"):
+        load_pretrained(tmp_path)
+
+
+def test_load_pretrained_still_reads_an_old_format_1_bundle_with_temporal_fields(tmp_path: Path):
+    """A format-1 file that carries the temporal fields (an early MTG bundle) still loads."""
+    from deepcontrail.segmentation.models import ModelConfig, build_model
+    from deepcontrail.segmentation.pretrained import (
+        BUNDLE_FORMAT_VERSION,
+        PretrainedConfig,
+        load_pretrained,
+        save_pretrained,
+    )
+
+    model_cfg = ModelConfig(
+        architecture="Unet",
+        encoder_name="resnet18",
+        encoder_weights=None,
+        in_channels=9,
+        temporal_fusion="features",
+    )
+    config = PretrainedConfig(
+        format_version=BUNDLE_FORMAT_VERSION,  # build a valid bundle, then downgrade its label
+        model=model_cfg,
+        false_color=RECIPE,
+        image_size=32,
+        native_size=16,
+        neighbour_frames=1,
+    )
+    save_pretrained(build_model(model_cfg), config, tmp_path)
+    cfg = tmp_path / "config.json"
+    data = json.loads(cfg.read_text())
+    data["format_version"] = 1  # as the old export wrote: format 1 with the temporal fields
+    cfg.write_text(json.dumps(data))
+
+    loaded = load_pretrained(tmp_path)
+
+    assert loaded.config.format_version == 1, "the declared version is read unchanged"
+    assert loaded.config.neighbour_frames == 1
+    assert loaded.config.model.temporal_fusion == "features"

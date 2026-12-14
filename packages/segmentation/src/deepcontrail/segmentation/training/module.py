@@ -8,6 +8,8 @@ import pytorch_lightning as pl
 import torch
 import torch.nn.functional as F
 
+from deepcontrail.segmentation.training.fed_memory import FedMemory
+
 
 class SegmentationModule(pl.LightningModule):
     """Thin Lightning wrapper around a plain ``nn.Module`` segmentation model.
@@ -62,6 +64,8 @@ class SegmentationModule(pl.LightningModule):
         self.optimizer_name = optimizer
         self.native_size = native_size
 
+        # Fed validation memory: this epoch's predictions, by item index, until their next frame.
+        self._fed = FedMemory()
         # Running (overlap, predicted, target) pixel counts of the training epoch, and of the
         # validation epoch (plus its target pixels that are neither 0 nor 1): global Dice/IoU at
         # constant memory, however large the validation set. Plain attributes, not buffers, so
@@ -116,15 +120,32 @@ class SegmentationModule(pl.LightningModule):
         self.log("train_iou", iou)
         self._train_counts = None
 
-    def validation_step(self, batch: tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> None:
+    def on_validation_epoch_start(self) -> None:
+        """Start every validation with no fed memory."""
+        self._fed.reset()
+
+    def validation_step(self, batch: tuple[torch.Tensor, ...], batch_idx: int) -> None:
         """Accumulate the pixel counts of the epoch's global Dice and IoU (threshold 0.5).
 
         Four integers are kept per epoch (overlap, predicted, target, and target pixels that are
         neither 0 nor 1), never the batch's maps: the memory does not grow with the validation set.
+        A batch of four, ``(images, masks, index, prev)``, comes from a fed-memory validation
+        (``memory_prior: feed``): the last input channel is replaced by the model's own prediction
+        for each item's previous frame (zeros where there is none), as at inference, and this
+        batch's predictions are kept for the items of the next frames.
         """
-        images, masks = batch
+        items = list(batch)  # a list: its length check does not narrow a tuple type
+        index = None
+        if len(items) >= 4:
+            images, masks, index, prev = items[0], items[1], items[2], items[3]
+            images = self._fed.feed(images, prev)
+        else:
+            images, masks = items[0], items[1]
         logits = self(images)
         loss = self.loss_fn(logits, masks.float())
+        if index is not None:
+            probs = torch.sigmoid(logits.detach()).squeeze(1)
+            self._fed.store(index, probs)
 
         with torch.no_grad():
             preds = torch.sigmoid(logits).squeeze(1) > 0.5
@@ -149,6 +170,7 @@ class SegmentationModule(pl.LightningModule):
             If a validation target held a value other than 0 or 1: validation scores binary
             masks (the strict consensus), as the core metrics require.
         """
+        self._fed.reset()
         if self._val_counts is None:
             return
         overlap, predicted, target, not_binary = self._val_counts.tolist()
