@@ -16,7 +16,7 @@ minutes, such as MTG-I1 FCI, and the tools to train and evaluate them on whole f
 - `deepcontrail-core`: `val_ids` fixes the validation scenes with a list (for example whole days);
   `bands.json` can declare `"nodata": "nan"`, and `FalseColorConfig.nan_fill` fills those pixels
   in the composite; the optional `metadata/neighbours.json` links each frame to its previous and
-  next one (`read_neighbours`, `context_ids`).
+  next one (`read_neighbours`, `context_ids`); `read_stem_list` reads a file of scene ids.
 - `deepcontrail-segmentation`:
   - `predict` takes scenes larger than the model's input: overlapping tiles, blended.
   - Training on random crops of large scenes (`data.crop_size`), validation on their tiles.

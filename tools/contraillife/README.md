@@ -39,5 +39,21 @@ deepcontrail-validate /path/to/dataset --deep
 - Conversion resumes: frames already converted are skipped (`--overwrite` rewrites them).
 
 `deepcontrail.contraillife.frames.read_frame(path)` reads one built frame as a `(H, W, 3)` array
-in the same channel order, for example a frame built for a date that is not in the dataset, to
-predict it with the MTG model.
+in the same channel order, for example a frame built for a date that is not in the dataset. To
+predict it with the MTG model (`pip install deepcontrail-segmentation`), make its composite with
+the bands of `band_manifest()`:
+
+```python
+from deepcontrail.contraillife.bands import band_manifest
+from deepcontrail.contraillife.frames import read_frame
+from deepcontrail.core import BandManifest, false_color_from_spectral
+from deepcontrail.segmentation import load_pretrained, predict_sequence
+
+model = load_pretrained("eurocontrol-asu/deepcontrail-segmentation-mtg", revision="v0.1.0")
+manifest = BandManifest.model_validate(band_manifest())
+composites = [
+    false_color_from_spectral(read_frame(path), model.config.false_color, manifest)
+    for path in paths  # the built frames of one sequence, in time order
+]
+maps = list(predict_sequence(model, composites))
+```

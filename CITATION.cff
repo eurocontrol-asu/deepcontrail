@@ -62,7 +62,7 @@ references:
     year: 2024
     url: "https://sesar.eu/sites/default/files/documents/sid/2024/papers/SIDs_2024_paper_028%20final.pdf"
   - type: data
-    title: "ContrailLife: contrails labelled in every frame and tracked through 8-hour Meteosat Third Generation satellite image sequences"
+    title: "ContrailLife: Frame-by-frame contrail annotations and tracks in Meteosat Third Generation imagery"
     authors:
       - family-names: Ballerini
         given-names: Franck
