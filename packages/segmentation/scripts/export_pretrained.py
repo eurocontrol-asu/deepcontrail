@@ -35,8 +35,10 @@ import torch
 from deepcontrail.core.contract import DatasetContractError, read_band_manifest, read_dataset_info
 from deepcontrail.segmentation.models import build_model
 from deepcontrail.segmentation.pretrained import (
+    BUNDLE_FORMAT_VERSION,
     PretrainedConfig,
     load_pretrained,
+    required_format_version,
     save_pretrained,
 )
 from deepcontrail.segmentation.training import load_configs
@@ -73,6 +75,15 @@ def _model_card(config: PretrainedConfig, data_root: str, name: str) -> str:
     metrics = "\n".join(f"| `{k}` | {v:.4f} |" for k, v in config.metrics.items()) or "| - | - |"
     provenance = "\n".join(f"| {k} | `{v}` |" for k, v in config.provenance.items())
     tta = "recommended (8 flips/rotations averaged)" if config.tta else "not used"
+    input_line, usage = _input_and_usage(config)
+    # predict() cuts a scene into native_size windows (a larger one: overlapping by half, blended)
+    # and gives each window to the network at image_size.
+    windows = (
+        f"in windows of {config.native_size} px (a larger scene: windows overlapping by half, "
+        "blended)"
+    )
+    if config.native_size != config.image_size:
+        windows += f", each resized to {config.image_size} px,"
     return f"""---
 library_name: deepcontrail
 tags: [contrails, semantic-segmentation, remote-sensing, satellite]
@@ -88,7 +99,7 @@ probability in a satellite false-colour composite.
 ## Model
 
 - **Architecture:** {config.model.architecture}, encoder `{config.model.encoder_name}`
-- **Input:** a 3-channel composite in [0, 1] (below), resized to {config.image_size} px and
+- **Input:** {input_line} in [0, 1] (below), {windows} and
   normalised with mean {list(config.normalize.mean)}, std {list(config.normalize.std)}
 - **Output:** contrail probability at the input's resolution; contrail where > {config.threshold}
 - **Test-time augmentation:** {tta}
@@ -101,17 +112,7 @@ probability in a satellite false-colour composite.
 
 ## Usage
 
-```python
-from deepcontrail.core import false_color_from_spectral, read_band_manifest
-from deepcontrail.segmentation import load_pretrained, predict
-
-model = load_pretrained("<this repository>")
-composite = false_color_from_spectral(bands, model.config.false_color, read_band_manifest(root))
-probabilities = predict(model, composite, tta=model.config.tta)
-mask = probabilities > model.config.threshold
-```
-
-`bands` is one `spectral_bands/<id>.npy` array of a dataset in the DeepContrail format.
+{usage}
 
 ## Evaluation
 
@@ -130,6 +131,58 @@ mask = probabilities > model.config.threshold
 TO FILL IN before publishing: the licence of these weights, and the attribution
 required by the training data's licence.
 """
+
+
+_SINGLE_FRAME_USAGE = """```python
+from deepcontrail.core import false_color_from_spectral, read_band_manifest
+from deepcontrail.segmentation import load_pretrained, predict
+
+model = load_pretrained("<this repository>")
+composite = false_color_from_spectral(bands, model.config.false_color, read_band_manifest(root))
+probabilities = predict(model, composite, tta=model.config.tta)
+mask = probabilities > model.config.threshold
+```
+
+`bands` is one `spectral_bands/<id>.npy` array of a dataset in the DeepContrail format."""
+
+_SEQUENCE_USAGE = """```python
+from deepcontrail.core import false_color_from_spectral, read_band_manifest
+from deepcontrail.segmentation import load_pretrained, predict_sequence
+
+model = load_pretrained("<this repository>")
+manifest = read_band_manifest(root)
+composites = [false_color_from_spectral(b, model.config.false_color, manifest) for b in sequence]
+for probabilities in predict_sequence(model, composites, tta=model.config.tta):
+    mask = probabilities > model.config.threshold
+```
+
+`sequence` holds the `spectral_bands/<id>.npy` arrays of one sequence of a dataset in the
+DeepContrail format, in time order, consecutive at the cadence the model was trained on (no gap
+detection). Call `predict_sequence` once per sequence: it stacks the neighbour frames (the nearest
+frame repeated at each end){memory_note}."""
+
+
+def _input_and_usage(config: PretrainedConfig) -> tuple[str, str]:
+    """Return the card's input description and usage example for this bundle.
+
+    A temporal or track-memory bundle cannot predict one 3-channel composite with ``predict``:
+    its example uses ``predict_sequence``, which stacks the frames and feeds the memory.
+    """
+    k = config.neighbour_frames
+    memory = config.model.track_memory
+    if k == 0 and not memory:
+        return "a 3-channel composite", _SINGLE_FRAME_USAGE
+    parts = []
+    if k:
+        parts.append(f"the 3-channel composites of {2 * k + 1} consecutive frames (t-{k} to t+{k})")
+    else:
+        parts.append("a 3-channel composite")
+    if memory:
+        parts.append(
+            "plus the model's own probability map of the previous frame as a memory channel"
+        )
+    memory_note = " and feeds each frame the map of the previous frame" if memory else ""
+    return ", ".join(parts), _SEQUENCE_USAGE.format(memory_note=memory_note)
 
 
 _INSTANCE_CARD_SECTION = """
@@ -215,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.score_model is not None and args.instance_pipeline is None:
         parser.error("--score-model needs --instance-pipeline: it is valid only for its pipeline")
 
-    data_cfg, _, _, model_cfg, *_ = load_configs(args.config)
+    data_cfg, _, _, model_cfg, _loss_cfg, training_cfg, *_ = load_configs(args.config)
     checkpoint: dict[str, Any] = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     weights = {
         k.removeprefix("model."): v
@@ -231,29 +284,47 @@ def main(argv: list[str] | None = None) -> int:
         "run_name": args.run_name or args.checkpoint.parent.name,
         "deepcontrail_version": version("deepcontrail-segmentation"),
     }
+    if training_cfg.init_from is not None:
+        provenance["init_from"] = training_cfg.init_from
+    if training_cfg.init_revision is not None:
+        provenance["init_revision"] = training_cfg.init_revision
     try:
         info = read_dataset_info(data_cfg.root)
-        provenance |= {"data_source": info.source, "data_export": str(info.export)}
+        provenance["data_source"] = info.source
+        if info.export is not None:
+            provenance["data_export"] = info.export
     except DatasetContractError:
         pass
 
+    # Build the config fields first (a placeholder version keeps the constructor happy), then set
+    # the format version to the lowest the fields need: 1 for a GOES bundle (readable by 0.3.x), 2
+    # for a temporal, track-memory or NaN-fill one.
     config = PretrainedConfig(
-        format_version=1,
+        format_version=BUNDLE_FORMAT_VERSION,
         model=model_cfg,
         false_color=data_cfg.false_color,
         normalize=data_cfg.normalize,
         image_size=data_cfg.image_size,
         native_size=int(checkpoint["hyper_parameters"]["native_size"]),
+        neighbour_frames=data_cfg.neighbour_frames,
         threshold=args.threshold,
         tta=args.tta,
         metrics=dict(args.metric),
         provenance=provenance,
     )
+    config = config.model_copy(update={"format_version": required_format_version(config)})
     save_pretrained(model, config, args.output_dir)
 
-    # The bundle must give exactly the checkpoint's outputs.
+    # The bundle must give exactly the checkpoint's outputs, on the model's own input channels
+    # (3 x (2k+1) for a temporal model, plus the memory channel of a track-memory model).
     loaded = load_pretrained(args.output_dir)
-    x = torch.randn(1, 3, config.image_size, config.image_size, generator=torch.manual_seed(0))
+    x = torch.randn(
+        1,
+        model_cfg.in_channels + (1 if model_cfg.track_memory else 0),
+        config.image_size,
+        config.image_size,
+        generator=torch.manual_seed(0),
+    )
     with torch.no_grad():
         if not torch.equal(loaded.model(x), model(x)):
             msg = "the exported bundle does not reproduce the checkpoint's outputs"

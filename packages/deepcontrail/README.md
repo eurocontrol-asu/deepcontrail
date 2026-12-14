@@ -16,9 +16,11 @@ installs:
 | [`deepcontrail-segmentation`](https://pypi.org/project/deepcontrail-segmentation/) | `deepcontrail.segmentation` | Semantic segmentation: training, pretrained models, prediction |
 | [`deepcontrail-instance`](https://pypi.org/project/deepcontrail-instance/) (with `[map,scores]`) | `deepcontrail.instance` | Instance segmentation: individual contrails with learned scores, COCO results |
 
-Each package can also be installed alone. The OpenContrails converter,
-[`deepcontrail-opencontrails`](https://pypi.org/project/deepcontrail-opencontrails/), is a separate
-tool (it needs TensorFlow) and is not included.
+Each package can also be installed alone. The dataset converters are separate tools and are not
+included: [`deepcontrail-opencontrails`](https://pypi.org/project/deepcontrail-opencontrails/)
+(OpenContrails, GOES-16; it needs TensorFlow) and
+[`deepcontrail-contraillife`](https://pypi.org/project/deepcontrail-contraillife/) (ContrailLife,
+MTG-I1 FCI).
 
 The quickstart, results and documentation are in the
 [repository README](https://github.com/eurocontrol-asu/deepcontrail#readme).

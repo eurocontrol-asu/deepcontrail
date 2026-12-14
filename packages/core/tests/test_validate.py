@@ -205,6 +205,156 @@ def test_missing_split_lists_are_fine(tmp_path: Path):
     assert report.ok, "splits_*.txt are optional"  # type: ignore[attr-defined]
 
 
+def _write_neighbours(root: Path, neighbours: dict[str, dict[str, str | None]]) -> None:
+    """Write ``metadata/neighbours.json``: scene id -> ``{"prev", "next"}``."""
+    (root / "metadata" / "neighbours.json").write_text(json.dumps(neighbours))
+
+
+# --- neighbours.json: temporal links -------------------------------------------------
+
+
+def test_validate_neighbours_valid_links_have_no_issues(tmp_path: Path):
+    root = _make_root(tmp_path)
+    _add_labelled_scene(root, "train", "13")  # a third train scene to chain 11 -> 12 -> 13
+    _write_metadata(
+        root,
+        {"train": 3, "test": 1},
+        ["semantic", "probability", "annotator", "instance"],
+        temporal=True,
+    )
+    _write_neighbours(
+        root,
+        {
+            "11": {"prev": None, "next": "12"},
+            "12": {"prev": "11", "next": "13"},
+            "13": {"prev": "12", "next": None},
+        },
+    )
+
+    report = _validate(root)
+
+    assert report.ok, f"a properly linked temporal dataset must pass: {report.issues}"  # type: ignore[attr-defined]
+
+
+def test_validate_neighbours_absent_file_is_fine(tmp_path: Path):
+    root = _make_root(tmp_path)  # _make_root writes no neighbours.json
+
+    report = _validate(root)
+
+    assert report.ok, "a dataset without metadata/neighbours.json simply stands alone"  # type: ignore[attr-defined]
+
+
+def test_validate_neighbours_malformed_file_is_reported(tmp_path: Path):
+    root = _make_root(tmp_path)
+    (root / "metadata" / "neighbours.json").write_text("{not valid json")
+
+    report = _validate(root)
+
+    assert "neighbours-file" in _rules(report), "a malformed neighbours.json cannot be read"
+
+
+def test_validate_neighbours_link_to_unknown_scene_is_reported(tmp_path: Path):
+    root = _make_root(tmp_path)
+    _write_neighbours(root, {"11": {"prev": None, "next": "99"}})  # scene "99" is not on disk
+
+    report = _validate(root)
+
+    assert "neighbour-missing" in _rules(report), "a link to a scene that is not on disk is broken"
+
+
+def test_validate_neighbours_link_across_splits_is_reported(tmp_path: Path):
+    root = _make_root(tmp_path)
+    # A symmetric link, so only the split rule fires (train scene 11 <-> test scene 21).
+    _write_neighbours(
+        root, {"11": {"prev": None, "next": "21"}, "21": {"prev": "11", "next": None}}
+    )
+
+    report = _validate(root)
+
+    assert "neighbour-split" in _rules(report), (
+        "a sequence must not span train/ and test/ (leakage)"
+    )
+
+
+def test_validate_neighbours_link_across_the_val_list_is_reported(tmp_path: Path):
+    root = _make_root(tmp_path)
+    (root / "splits_val.txt").write_text("12\n")
+    # A symmetric link, so only the validation rule fires (train scene 11 <-> val scene 12).
+    _write_neighbours(
+        root, {"11": {"prev": None, "next": "12"}, "12": {"prev": "11", "next": None}}
+    )
+
+    report = _validate(root)
+
+    assert "neighbour-val" in _rules(report), (
+        "a sequence must not span the train/validation boundary of splits_val.txt"
+    )
+
+
+def test_validate_neighbours_links_inside_the_val_list_are_fine(tmp_path: Path):
+    root = _make_root(tmp_path)
+    (root / "splits_val.txt").write_text("11\n12\n")
+    _write_neighbours(
+        root, {"11": {"prev": None, "next": "12"}, "12": {"prev": "11", "next": None}}
+    )
+
+    report = _validate(root)
+
+    assert "neighbour-val" not in _rules(report), "a whole sequence in validation is fine"
+    assert report.ok, f"no issue expected: {report.issues}"  # type: ignore[attr-defined]
+
+
+def test_validate_neighbours_self_link_is_reported(tmp_path: Path):
+    root = _make_root(tmp_path)
+    _write_neighbours(root, {"11": {"prev": None, "next": "11"}})
+
+    report = _validate(root)
+
+    assert "neighbour-self" in _rules(report), "a scene must not list itself as its own neighbour"
+
+
+def test_validate_neighbours_one_way_link_is_reported(tmp_path: Path):
+    root = _make_root(tmp_path)
+    # 11.next is 12 but 12.prev is not 11: the link is asymmetric.
+    _write_neighbours(
+        root, {"11": {"prev": None, "next": "12"}, "12": {"prev": None, "next": None}}
+    )
+
+    report = _validate(root)
+
+    assert "neighbour-asymmetric" in _rules(report), "if 11.next is 12 then 12.prev must be 11"
+
+
+# --- splits_val.txt: validation ids are a subset of train ----------------------------
+
+
+def test_validate_val_list_subset_of_train_has_no_issues(tmp_path: Path):
+    root = _make_root(tmp_path)
+    (root / "splits_val.txt").write_text("11\n12\n")  # both are labelled train scenes
+
+    report = _validate(root)
+
+    assert report.ok, f"val ids that are all labelled train scenes are fine: {report.issues}"  # type: ignore[attr-defined]
+
+
+def test_validate_val_list_with_a_test_id_is_reported(tmp_path: Path):
+    root = _make_root(tmp_path)
+    (root / "splits_val.txt").write_text("11\n21\n")  # "21" is a test scene, not a train one
+
+    report = _validate(root)
+
+    assert "val-list" in _rules(report), "splits_val.txt ids must be train scenes, never test"
+
+
+def test_validate_val_list_with_a_duplicate_is_reported(tmp_path: Path):
+    root = _make_root(tmp_path)
+    (root / "splits_val.txt").write_text("11\n12\n12\n")
+
+    report = _validate(root)
+
+    assert "val-list" in _rules(report), "splits_val.txt must not list an id twice"
+
+
 def test_task_needs_its_label_declared(tmp_path: Path):
     root = _make_root(tmp_path)
     _write_metadata(root, {"train": 2, "test": 1}, ["semantic", "probability", "annotator"])
@@ -273,6 +423,45 @@ def test_non_finite_bands_are_reported(tmp_path: Path):
     report = _validate(root, deep=True)
 
     assert "bands" in _rules(report)
+
+
+def test_validate_deep_accepts_nan_when_manifest_declares_nodata(tmp_path: Path):
+    root = _make_root(tmp_path)
+    manifest = root / "spectral_bands" / "bands.json"
+    payload = json.loads(manifest.read_text()) | {"nodata": "nan"}
+    manifest.write_text(json.dumps(payload))
+    bands = np.full((*SIZE, 3), 250.0, np.float32)
+    bands[0, 0, 0] = np.nan
+    np.save(root / "spectral_bands" / "test" / "21.npy", bands)
+
+    report = _validate(root, deep=True)
+
+    assert "bands" not in _rules(report), "a declared nodata: nan allows NaN pixels"
+
+
+def test_validate_deep_rejects_inf_even_with_nodata(tmp_path: Path):
+    root = _make_root(tmp_path)
+    manifest = root / "spectral_bands" / "bands.json"
+    payload = json.loads(manifest.read_text()) | {"nodata": "nan"}
+    manifest.write_text(json.dumps(payload))
+    bands = np.full((*SIZE, 3), 250.0, np.float32)
+    bands[0, 0, 0] = np.inf
+    np.save(root / "spectral_bands" / "test" / "21.npy", bands)
+
+    report = _validate(root, deep=True)
+
+    assert "bands" in _rules(report), "infinite values are never allowed, even with nodata"
+
+
+def test_validate_deep_rejects_nan_without_nodata(tmp_path: Path):
+    root = _make_root(tmp_path)
+    bands = np.full((*SIZE, 3), 250.0, np.float32)
+    bands[0, 0, 0] = np.nan
+    np.save(root / "spectral_bands" / "test" / "21.npy", bands)
+
+    report = _validate(root, deep=True)
+
+    assert "bands" in _rules(report), "NaN without a declared nodata is rejected"
 
 
 def test_scene_size_mismatch_is_reported(tmp_path: Path):

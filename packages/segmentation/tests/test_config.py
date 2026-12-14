@@ -40,6 +40,17 @@ def test_augmentation_config_defaults():
     assert cfg.random_rotate_90 == 0.5
 
 
+def test_memory_corruption_config_is_exported():
+    import deepcontrail.segmentation as package
+    from deepcontrail.segmentation import MemoryCorruptionConfig
+    from deepcontrail.segmentation.config import MemoryCorruptionConfig as ConfigClass
+
+    assert MemoryCorruptionConfig is ConfigClass, (
+        "the package must re-export MemoryCorruptionConfig like its sibling configs"
+    )
+    assert "MemoryCorruptionConfig" in package.__all__
+
+
 def test_data_config_defaults():
     from deepcontrail.segmentation.config import NormalizeConfig, SegmentationDataConfig
 

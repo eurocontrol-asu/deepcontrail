@@ -21,7 +21,8 @@ uv sync --group convert    # only if you work on the OpenContrails converter (Te
 ```
 
 The packages live in `packages/<name>/src/deepcontrail/<name>/` and share the `deepcontrail`
-namespace; the converter is in `tools/opencontrails/`. Each package has its own `tests/`.
+namespace; the converters are in `tools/` (`opencontrails/`, `contraillife/`). Each package has
+its own `tests/`.
 
 ## Make a change
 

@@ -10,6 +10,7 @@ import torch
 from deepcontrail.core.metrics import dice_coefficient, iou_score
 from deepcontrail.segmentation.losses import LossConfig, build_loss
 from deepcontrail.segmentation.models import ModelConfig, build_model
+from deepcontrail.segmentation.training.fed_memory import FedMemory
 from deepcontrail.segmentation.training.module import SegmentationModule
 from deepcontrail.segmentation.training.tta import tta_predict
 
@@ -102,12 +103,20 @@ def evaluate_global(
     is ``None``, sweeps thresholds to find the optimal Dice. When a threshold
     is given, applies it directly (used for test set with val-tuned threshold).
 
+    The loader yields either two-item batches ``(images, masks)`` or, for a
+    fed-memory validation (``memory_prior: feed``), four-item batches
+    ``(images, masks, index, prev)`` in time order. In the latter case a fresh
+    :class:`~deepcontrail.segmentation.training.fed_memory.FedMemory` feeds each
+    item the map the model predicted for its previous frame (as at inference)
+    before the forward, and stores this batch's probabilities for its next
+    frame.
+
     Parameters
     ----------
     module
         Trained Lightning module.
     data_loader
-        Data loader for the split to evaluate.
+        Data loader for the split to evaluate (two- or four-item batches).
     device
         Device to run inference on.
     prefix
@@ -129,14 +138,20 @@ def evaluate_global(
 
     all_probs: list[np.ndarray] = []
     all_targets: list[np.ndarray] = []
+    memory = FedMemory()
 
-    for images, masks in data_loader:
-        images = images.to(device)
-        if tta:
+    for batch in data_loader:
+        images = batch[0].to(device)
+        masks = batch[1]
+        if len(batch) >= 4:
+            images = memory.feed(images, batch[3])
+            probs = tta_predict(module, images) if tta else torch.sigmoid(module(images)).squeeze(1)
+            memory.store(batch[2], probs)
+            probs = probs.cpu().numpy().astype(np.float32)
+        elif tta:
             probs = tta_predict(module, images).cpu().numpy().astype(np.float32)
         else:
-            logits = module(images)
-            probs = torch.sigmoid(logits).squeeze(1).cpu().numpy().astype(np.float32)
+            probs = torch.sigmoid(module(images)).squeeze(1).cpu().numpy().astype(np.float32)
         all_probs.append(probs.ravel())
         all_targets.append(masks.numpy().astype(np.uint8).ravel())
 
@@ -178,7 +193,7 @@ def evaluate_ensemble(
     training_config
         Training hyper-parameters used to rebuild each module.
     data_loader
-        Data loader for the split to evaluate.
+        Data loader for the split to evaluate (two- or four-item batches).
     device
         Device to run inference on.
     steps_per_epoch
@@ -193,6 +208,14 @@ def evaluate_ensemble(
     -------
     dict[str, float]
         Metrics dict in the same format as :func:`evaluate_global`.
+
+    Notes
+    -----
+    Four-item batches ``(images, masks, index, prev)`` come from a fed-memory
+    validation: a fresh :class:`~deepcontrail.segmentation.training.fed_memory.FedMemory`
+    feeds each item the map it predicted for its previous frame before the
+    forward, and stores the ensemble's averaged probabilities for its next
+    frame.
     """
     modules: list[SegmentationModule] = [
         SegmentationModule.load_from_checkpoint(
@@ -215,15 +238,21 @@ def evaluate_ensemble(
 
     all_probs: list[np.ndarray] = []
     all_targets: list[np.ndarray] = []
+    memory = FedMemory()
 
-    for images, masks in data_loader:
-        images = images.to(device)
+    for batch in data_loader:
+        images = batch[0].to(device)
+        masks = batch[1]
+        if len(batch) >= 4:
+            images = memory.feed(images, batch[3])
 
         if tta:
             stack = [tta_predict(module, images) for module in modules]
         else:
             stack = [torch.sigmoid(module(images)).squeeze(1) for module in modules]
         avg_probs = torch.stack(stack).mean(dim=0)
+        if len(batch) >= 4:
+            memory.store(batch[2], avg_probs)
 
         all_probs.append(avg_probs.cpu().numpy().astype(np.float32).ravel())
         all_targets.append(masks.numpy().astype(np.uint8).ravel())

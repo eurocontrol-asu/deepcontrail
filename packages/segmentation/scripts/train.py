@@ -49,7 +49,6 @@ import timm
 import torch
 from dotenv import find_dotenv, load_dotenv
 from pytorch_lightning.loggers import MLFlowLogger
-from torch.utils.data import DataLoader
 
 from deepcontrail.core.contract import (
     BAND_MANIFEST_PATH,
@@ -62,6 +61,7 @@ from deepcontrail.segmentation.models import ModelConfig, build_model
 from deepcontrail.segmentation.training import (
     SegmentationModule,
     TrainingConfig,
+    build_eval_loader,
     evaluate_global,
     prepare_training,
 )
@@ -281,6 +281,14 @@ def _metric_history(client: Any, run_id: str) -> dict[str, list[tuple[int, float
 # ---------------------------------------------------------------------------
 
 
+def _evaluation_desc(cfg: SegmentationDataConfig) -> str:
+    """Describe how a split is scored: tiles or whole scenes, and how the memory is fed."""
+    memory = {"feed": "memory fed in time order", "empty": "memory empty"}.get(
+        cfg.memory_prior, "no memory"
+    )
+    return f"{'tiles' if cfg.crop_size else 'scenes'}, {memory}"
+
+
 def main(args: argparse.Namespace) -> None:
     """Orchestrate training, evaluation, and MLflow logging.
 
@@ -416,6 +424,14 @@ def main(args: argparse.Namespace) -> None:
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+        # What the numbers describe, per split: the tiles (or whole scenes) scored, and how the
+        # track memory was fed (the model's own previous predictions in time order, an empty
+        # memory, or no memory at all), so the printed metrics read as what they measure.
+        described = [f"val: {_evaluation_desc(run.val_data_cfg)}"]
+        if not args.skip_test:
+            described.append(f"test: {_evaluation_desc(test_data_cfg)}")
+        print(f"post-training evaluation: {'; '.join(described)}")
+
         # Global evaluation on val (with threshold search)
         logger.info("Evaluating on val set with threshold search...")
         val_metrics = evaluate_global(best_module, val_loader, device, prefix="val")
@@ -437,14 +453,8 @@ def main(args: argparse.Namespace) -> None:
         if not args.skip_test:
             logger.info("Evaluating on test set (threshold=%.2f from val)...", val_threshold)
             test_ds = test_ds_for_count or SegmentationDataset(test_data_cfg)
-            test_loader: DataLoader[Any] = DataLoader(
-                test_ds,  # type: ignore[arg-type]  # map-style dataset
-                batch_size=test_data_cfg.batch_size,
-                shuffle=False,
-                num_workers=test_data_cfg.num_workers,
-                pin_memory=True,
-                drop_last=False,
-            )
+            # Scored like validation: in time order with the model's own maps when it is fed.
+            test_loader = build_eval_loader(test_ds, test_data_cfg)
             test_metrics = evaluate_global(
                 best_module, test_loader, device, prefix="test", threshold=val_threshold
             )

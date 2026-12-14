@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from deepcontrail.segmentation.models import ModelConfig
+
 RECIPE = {
     "channels": [
         {"bands": ["ir_123", "ir_105"], "bounds": [-4, 2]},
@@ -145,6 +147,300 @@ def test_default_run_name_names_the_model_and_time():
     name = default_run_name(ModelConfig(architecture="Unet", encoder_name="resnet18"))
 
     assert name.startswith("Unet-resnet18-")
+
+
+# --- initial weights (fine-tuning) -----------------------------------------------------
+
+
+def _tiny_model_cfg() -> ModelConfig:
+    return ModelConfig(
+        architecture="Unet",
+        encoder_name="resnet18",
+        encoder_weights=None,
+        in_channels=3,
+        classes=1,
+    )
+
+
+def _save_bundle(tmp_path: Path, model_cfg, *, native_size: int = 16) -> Path:
+    """Save a pretrained bundle holding a freshly built model's weights."""
+    from deepcontrail.segmentation.models import build_model
+    from deepcontrail.segmentation.pretrained import PretrainedConfig, save_pretrained
+
+    weights = build_model(model_cfg)
+    config = PretrainedConfig(
+        format_version=1,
+        model=model_cfg,
+        false_color=RECIPE,
+        image_size=32,
+        native_size=native_size,
+    )
+    directory = tmp_path / "bundle"
+    save_pretrained(weights, config, directory)
+    return directory, weights
+
+
+def test_load_initial_weights_from_bundle_copies_every_weight(tmp_path: Path) -> None:
+    import torch
+
+    from deepcontrail.segmentation.models import build_model
+    from deepcontrail.segmentation.training.run import load_initial_weights
+
+    model_cfg = _tiny_model_cfg()
+    directory, source = _save_bundle(tmp_path, model_cfg)
+    target = build_model(model_cfg)
+
+    load_initial_weights(target, str(directory))
+
+    after = target.state_dict()
+    for key, tensor in source.state_dict().items():
+        assert torch.equal(after[key], tensor), f"weight {key} must come from the bundle"
+
+
+def test_load_initial_weights_from_ckpt_strips_the_model_prefix(tmp_path: Path) -> None:
+    import torch
+
+    from deepcontrail.segmentation.models import build_model
+    from deepcontrail.segmentation.training.run import load_initial_weights
+
+    model_cfg = _tiny_model_cfg()
+    source = build_model(model_cfg)
+    # A Lightning checkpoint keeps the module's weights under a "model." prefix.
+    state_dict = {f"model.{key}": value for key, value in source.state_dict().items()}
+    checkpoint = tmp_path / "model.ckpt"
+    torch.save({"state_dict": state_dict}, checkpoint)
+    target = build_model(model_cfg)
+
+    load_initial_weights(target, str(checkpoint))
+
+    after = target.state_dict()
+    for key, value in state_dict.items():
+        assert torch.equal(after[key.removeprefix("model.")], value), (
+            "the 'model.' prefix must be stripped before loading the checkpoint's weights"
+        )
+
+
+def test_load_initial_weights_with_other_architecture_raises(tmp_path: Path) -> None:
+    from deepcontrail.segmentation.models import build_model
+    from deepcontrail.segmentation.training.run import load_initial_weights
+
+    model_cfg = _tiny_model_cfg()
+    directory, _source = _save_bundle(tmp_path, model_cfg)
+    target = build_model(model_cfg.model_copy(update={"classes": 2}))
+
+    with pytest.raises(RuntimeError, match=r"size mismatch|Unexpected key|Missing key"):
+        load_initial_weights(target, str(directory))
+
+
+def test_prepare_training_with_init_from_starts_from_those_weights(
+    tmp_path: Path, synthetic_root: Path
+) -> None:
+    import torch
+
+    from deepcontrail.segmentation.training import prepare_training
+
+    model_cfg = _tiny_model_cfg()
+    directory, source = _save_bundle(tmp_path, model_cfg)
+    config = _config(tmp_path, synthetic_root, init_from=str(directory))
+
+    run = prepare_training(config, output_dir=tmp_path / "runs", run_name="ft", accelerator="cpu")
+
+    after = run.module.model.state_dict()
+    for key, tensor in source.state_dict().items():
+        assert torch.equal(after[key], tensor), f"the module must start from the bundle's {key}"
+
+
+def test_load_initial_weights_other_mismatch_still_raises(tmp_path: Path) -> None:
+    """Weights of another input width are rejected by the strict load, not adapted."""
+    from deepcontrail.segmentation.models import build_model
+    from deepcontrail.segmentation.training.run import load_initial_weights
+
+    source_cfg = _tiny_model_cfg().model_copy(update={"in_channels": 3})
+    directory, _source = _save_bundle(tmp_path, source_cfg)
+    target = build_model(_tiny_model_cfg().model_copy(update={"in_channels": 6}))
+
+    with pytest.raises(RuntimeError, match=r"size mismatch|Unexpected key|Missing key"):
+        load_initial_weights(target, str(directory))
+
+
+def test_prepare_training_rejects_in_channels_not_matching_context(
+    tmp_path: Path, synthetic_root: Path
+) -> None:
+    """neighbour_frames=1 needs in_channels=9; a 3-channel model is rejected before anything builds."""
+    import yaml
+
+    from deepcontrail.segmentation.training import prepare_training
+
+    config = {
+        "data": {
+            "root": str(synthetic_root),
+            "false_color": RECIPE,
+            "image_size": 32,
+            "neighbour_frames": 1,
+        },
+        "model": {
+            "architecture": "Unet",
+            "encoder_name": "resnet18",
+            "encoder_weights": None,
+            "in_channels": 3,
+            "classes": 1,
+        },
+        "loss": {"name": "bce"},
+        "training": {"epochs": 1, "precision": "32-true"},
+    }
+    path = tmp_path / "experiment.yaml"
+    path.write_text(yaml.safe_dump(config))
+
+    with pytest.raises(ValueError, match="9"):
+        prepare_training(path, output_dir=tmp_path / "runs", accelerator="cpu")
+
+
+def test_prepare_training_rejects_a_non_three_channel_model_without_context(
+    tmp_path: Path, synthetic_root: Path
+) -> None:
+    """neighbour_frames=0 needs in_channels=3; a 6-channel model is rejected with both numbers."""
+    import yaml
+
+    from deepcontrail.segmentation.training import prepare_training
+
+    config = {
+        "data": {"root": str(synthetic_root), "false_color": RECIPE, "image_size": 32},
+        "model": {
+            "architecture": "Unet",
+            "encoder_name": "resnet18",
+            "encoder_weights": None,
+            "in_channels": 6,
+            "classes": 1,
+        },
+        "loss": {"name": "bce"},
+        "training": {"epochs": 1, "precision": "32-true"},
+    }
+    path = tmp_path / "experiment.yaml"
+    path.write_text(yaml.safe_dump(config))
+
+    with pytest.raises(ValueError, match="3"):
+        prepare_training(path, output_dir=tmp_path / "runs", accelerator="cpu")
+
+
+# --- gradient checkpointing ------------------------------------------------------------
+
+
+def test_enable_gradient_checkpointing_switches_on_every_timm_stage():
+    from deepcontrail.segmentation.models import ModelConfig, build_model
+    from deepcontrail.segmentation.training.run import enable_gradient_checkpointing
+
+    model = build_model(
+        ModelConfig(
+            architecture="Unet",
+            encoder_name="tu-convnext_atto",
+            encoder_weights=None,
+        )
+    )
+
+    count = enable_gradient_checkpointing(model)
+
+    stages = [
+        module
+        for module in model.modules()
+        if hasattr(module, "blocks")
+        and isinstance(getattr(module, "grad_checkpointing", None), bool)
+    ]
+    assert count == len(stages), "the returned count must be the number of stages switched on"
+    assert count > 0, "a timm encoder must have at least one stage that supports checkpointing"
+    for stage in stages:
+        assert stage.grad_checkpointing is True, "every timm stage must be switched on"
+    wrappers = [
+        module
+        for module in model.modules()
+        if not hasattr(module, "blocks")
+        and isinstance(getattr(module, "grad_checkpointing", None), bool)
+    ]
+    assert wrappers, "the timm feature wrapper (a flag but no blocks) should exist here"
+    for wrapper in wrappers:
+        assert wrapper.grad_checkpointing is False, (
+            "the feature wrapper has the flag but no blocks, so it must be left off"
+        )
+
+
+def test_gradient_checkpointing_gives_the_same_gradients():
+    import copy
+
+    import torch
+
+    from deepcontrail.segmentation.models import ModelConfig, build_model
+    from deepcontrail.segmentation.training.run import enable_gradient_checkpointing
+
+    torch.manual_seed(0)
+    model = build_model(
+        ModelConfig(
+            architecture="Unet",
+            encoder_name="tu-convnext_atto",
+            encoder_weights=None,
+        )
+    )
+    checkpointed = copy.deepcopy(model)
+    enable_gradient_checkpointing(checkpointed)
+
+    model.train()
+    checkpointed.train()
+    x = torch.randn(2, 3, 32, 32, generator=torch.Generator().manual_seed(1))
+    model(x).mean().backward()
+    checkpointed(x).mean().backward()
+
+    for name, param in model.named_parameters():
+        plain_grad = param.grad
+        ckpt_grad = dict(checkpointed.named_parameters())[name].grad
+        assert plain_grad is not None, f"the plain model must have a gradient for {name}"
+        assert ckpt_grad is not None, f"the checkpointed model must have a gradient for {name}"
+        assert torch.allclose(plain_grad, ckpt_grad, atol=1e-6), (
+            f"the gradients of {name} must be the same with and without checkpointing"
+        )
+
+
+def test_enable_gradient_checkpointing_without_timm_stages_raises():
+    from deepcontrail.segmentation.models import build_model
+    from deepcontrail.segmentation.training.run import enable_gradient_checkpointing
+
+    model = build_model(_tiny_model_cfg())
+
+    with pytest.raises(ValueError, match="gradient_checkpointing"):
+        enable_gradient_checkpointing(model)
+
+
+def test_prepare_training_with_gradient_checkpointing_switches_it_on(
+    tmp_path: Path, synthetic_root: Path
+):
+    from deepcontrail.segmentation.training import prepare_training
+
+    config = _config(tmp_path, synthetic_root, gradient_checkpointing=True)
+    with config.open() as f:
+        data = yaml.safe_load(f)
+    data["model"]["encoder_name"] = "tu-convnext_atto"
+    with config.open("w") as f:
+        yaml.safe_dump(data, f)
+
+    run = prepare_training(config, output_dir=tmp_path / "runs", run_name="gc", accelerator="cpu")
+
+    stages = [
+        module
+        for module in run.module.model.modules()
+        if hasattr(module, "blocks")
+        and isinstance(getattr(module, "grad_checkpointing", None), bool)
+    ]
+    assert stages, "a timm encoder must have at least one stage that supports checkpointing"
+    for stage in stages:
+        assert stage.grad_checkpointing is True, "prepare_training must switch checkpointing on"
+
+
+def test_prepare_training_gradient_checkpointing_with_resnet_raises(
+    tmp_path: Path, synthetic_root: Path
+):
+    from deepcontrail.segmentation.training import prepare_training
+
+    config = _config(tmp_path, synthetic_root, gradient_checkpointing=True)
+
+    with pytest.raises(ValueError, match="gradient_checkpointing"):
+        prepare_training(config, output_dir=tmp_path / "runs", run_name="gc", accelerator="cpu")
 
 
 # --- loggers ---------------------------------------------------------------------------

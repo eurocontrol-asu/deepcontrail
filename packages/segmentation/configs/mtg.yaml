@@ -1,0 +1,98 @@
+# Reference configuration for MTG-I1 FCI contrail segmentation (1 km, 10-minute sequences).
+#
+# Data: ContrailLife (doi:10.5281/zenodo.25023634) converted by deepcontrail-contraillife
+# (tools/contraillife): MTG FCI frames of 1024 x 1024 px at ~1 km,
+# 120 labelled sequences of 48 frames 10 minutes apart, three labellers per frame; the soft label
+# (mean of the labellers) trains, the majority (at least 2 of 3) scores. Train / validation / test
+# are whole days (validation: splits_val.txt written by the converter).
+#
+# Model: Unet++ + CAFormer-B36, started from the GOES-16 model
+# eurocontrol-asu/deepcontrail-segmentation-goes v0.1.0 (same composite, same 1 km network pixel).
+# - temporal: frames t - 10 min, t and t + 10 min go through the same encoder; their features are
+#   merged at every scale after the neighbours are moved onto frame t by a motion found by
+#   correlation at 1/8 scale (contrails drift ~12 px per 10 min, 95% under 26 px).
+# - track memory: the model also takes its own prediction for t - 10 min, moved by the same
+#   motion. Training feeds the previous frame's label instead, corrupted to look like a prediction
+#   (shifted, blurred, contrails dropped, false copies added); the checkpoint is chosen on a
+#   validation fed with the model's own previous predictions, frames in time order, as in use.
+#
+# Results (whole 1024 px frames, D4 TTA, majority of the labellers, threshold 0.45 chosen on
+# validation; 3 seeds): validation Dice 0.650 +/- 0.001, test 0.662 +/- 0.004. The GOES model
+# without fine-tuning scores 0.49 on the same test set (Dice at 0.5). GPU training is not
+# bit-for-bit reproducible; compare changes over several seeds.
+#
+# Prediction needs whole sequences in time order (see the package README, "Temporal and
+# track-memory models"): scripts/export_predictions.py does it for a dataset split.
+
+data:
+  root: /path/to/mtg_dataset  # replace, or pass --data-root
+  split: train
+  mask_type: probability  # soft labels (mean of the three labellers)
+  false_color:  # the standard ash RGB the labellers saw
+    channels:
+      - {bands: [ir_123_minus_ir_105], bounds: [-4, 2]}  # R: 12.3 - 10.5 um (2 km)
+      - {bands: [ir_105, ir_87], bounds: [-4, 5]}        # G: 10.5 (1 km) - 8.7 um (2 km)
+      - {bands: [ir_105], bounds: [243, 303]}            # B: 10.5 um (1 km)
+    nan_fill: 0.0  # no data (frame borders) -> black, as in the labelling tool
+  pixel_shift: 0.0
+  seed: 42
+  val_ids: splits_val.txt
+  neighbour_frames: 1  # t - 10 min, t, t + 10 min (metadata/neighbours.json)
+  memory_prior: labels
+  memory_corruption:
+    ghost_rate: 0.5      # half the items get a false copy of the memory 16-64 px away
+    ghost_shift: [16, 64]
+    max_dilation: 3      # contrails widened by 0-3 px
+  memory_validation: feed
+  crop_size: 512    # random 512 px crops of the 1024 px frames for training; tiles for validation
+  image_size: 512   # no resize: the network pixel stays 1 km
+  batch_size: 32
+  num_workers: 2
+  prefetch_factor: 1  # three frames per item: keep the shared-memory queue small
+  augmentation:
+    horizontal_flip: 0.5
+    vertical_flip: 0.5
+    random_rotate_90: 0.5
+    shift_scale_rotate: 0.7
+    shift_limit: 0.0625
+    scale_limit: 0.1
+    rotate_limit: 30
+    brightness_contrast: 0.5
+    gaussian_blur: 0.3
+    blur_limit: [3, 3]
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+
+model:
+  architecture: UnetPlusPlus
+  encoder_name: tu-caformer_b36.sail_in22k_ft_in1k_384
+  encoder_weights: null  # the weights come from init_from
+  in_channels: 9  # 3 frames x 3 channels
+  temporal_fusion: features
+  temporal_alignment: correlation
+  track_memory: true
+  memory_follows_flow: true
+  classes: 1
+
+loss:
+  name: composite
+  from_logits: true
+  smooth: 1.0
+  composite_weights:
+    bce: 1.0
+    dice: 1.0
+
+training:
+  epochs: 10  # validation Dice plateaus within the first epochs
+  lr: 1.0e-4
+  optimizer: AdamW
+  scheduler: CosineAnnealingLR
+  warmup_epochs: 1
+  scheduler_interval: step
+  weight_decay: 5.0e-2
+  precision: bf16-mixed  # float16 overflows with CAFormer
+  gradient_clip_val: 1.0
+  gradient_checkpointing: true  # batch 32 of 3 frames fits in ~33 GB instead of ~90 GB
+  init_from: eurocontrol-asu/deepcontrail-segmentation-goes
+  init_revision: v0.1.0

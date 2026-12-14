@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [deepcontrail, core, segmentation, instance, opencontrails]
+        package: [deepcontrail, core, segmentation, instance, contraillife, opencontrails]
         python: ["3.11", "3.13"]
         # Per-package settings, added to every Python version of that package.
         include:
@@ -39,6 +39,8 @@ jobs:
             path: packages/instance
             extras: "[map,scores]"
             test-deps: optuna
+          - package: contraillife
+            path: tools/contraillife
           - package: opencontrails
             path: tools/opencontrails
     steps:

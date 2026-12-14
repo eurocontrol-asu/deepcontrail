@@ -1,0 +1,488 @@
+{
+ "dataset": "ContrailLife",
+ "version": "1.0.0",
+ "doi": "10.5281/zenodo.25023635",
+ "description": "Whole-day split of the DeepContrail MTG-I1 FCI model: every sequence with its split and its day group (calendar day, merged with sequences overlapping in space and time).",
+ "sequences": {
+  "MTG_202504010000_202504010800_zone23_frame4": {
+   "split": "train",
+   "group": "2025-04-01"
+  },
+  "MTG_202504010710_202504011510_zone23_frame3": {
+   "split": "train",
+   "group": "2025-04-01"
+  },
+  "MTG_202504030000_202504030800_zone33_frame3": {
+   "split": "test",
+   "group": "2025-04-03"
+  },
+  "MTG_202504030020_202504030820_zone25_frame3": {
+   "split": "test",
+   "group": "2025-04-03"
+  },
+  "MTG_202504060300_202504061100_zone31_frame4": {
+   "split": "train",
+   "group": "2025-04-06"
+  },
+  "MTG_202504060510_202504061310_zone28_frame3": {
+   "split": "train",
+   "group": "2025-04-06"
+  },
+  "MTG_202504080800_202504081600_zone32_frame4": {
+   "split": "val",
+   "group": "2025-04-08"
+  },
+  "MTG_202504090430_202504091230_zone29_frame1": {
+   "split": "train",
+   "group": "2025-04-09"
+  },
+  "MTG_202504091010_202504091810_zone26_frame3": {
+   "split": "train",
+   "group": "2025-04-09"
+  },
+  "MTG_202504100000_202504100800_zone25_frame3": {
+   "split": "train",
+   "group": "2025-04-10"
+  },
+  "MTG_202504140100_202504140900_zone31_frame4": {
+   "split": "test",
+   "group": "2025-04-14"
+  },
+  "MTG_202504150130_202504150930_zone26_frame4": {
+   "split": "train",
+   "group": "2025-04-15"
+  },
+  "MTG_202504151350_202504152150_zone34_frame2": {
+   "split": "train",
+   "group": "2025-04-15"
+  },
+  "MTG_202504180540_202504181340_zone31_frame4": {
+   "split": "train",
+   "group": "2025-04-18"
+  },
+  "MTG_202504181030_202504181830_zone25_frame3": {
+   "split": "train",
+   "group": "2025-04-18"
+  },
+  "MTG_202504210400_202504211200_zone29_frame4": {
+   "split": "train",
+   "group": "2025-04-21"
+  },
+  "MTG_202504220250_202504221050_zone23_frame0": {
+   "split": "val",
+   "group": "2025-04-22"
+  },
+  "MTG_202504220250_202504221050_zone37_frame5": {
+   "split": "val",
+   "group": "2025-04-22"
+  },
+  "MTG_202504230000_202504230800_zone28_frame3": {
+   "split": "train",
+   "group": "2025-04-23"
+  },
+  "MTG_202504230420_202504231220_zone32_frame3": {
+   "split": "train",
+   "group": "2025-04-23"
+  },
+  "MTG_202504241130_202504241930_zone24_frame3": {
+   "split": "test",
+   "group": "2025-04-24"
+  },
+  "MTG_202504241250_202504242050_zone28_frame3": {
+   "split": "test",
+   "group": "2025-04-24"
+  },
+  "MTG_202504250210_202504251010_zone27_frame4": {
+   "split": "train",
+   "group": "2025-04-25"
+  },
+  "MTG_202504250810_202504251610_zone25_frame2": {
+   "split": "train",
+   "group": "2025-04-25"
+  },
+  "MTG_202504260000_202504260800_zone24_frame4": {
+   "split": "train",
+   "group": "2025-04-26"
+  },
+  "MTG_202504260000_202504260800_zone34_frame4": {
+   "split": "train",
+   "group": "2025-04-26"
+  },
+  "MTG_202504270050_202504270850_zone32_frame4": {
+   "split": "train",
+   "group": "2025-04-27"
+  },
+  "MTG_202504270220_202504271020_zone35_frame4": {
+   "split": "train",
+   "group": "2025-04-27"
+  },
+  "MTG_202504280000_202504280800_zone24_frame3": {
+   "split": "test",
+   "group": "2025-04-28"
+  },
+  "MTG_202504280000_202504280800_zone29_frame3": {
+   "split": "test",
+   "group": "2025-04-28"
+  },
+  "MTG_202504290000_202504290800_zone25_frame3": {
+   "split": "train",
+   "group": "2025-04-29"
+  },
+  "MTG_202504290440_202504291240_zone30_frame3": {
+   "split": "train",
+   "group": "2025-04-29"
+  },
+  "MTG_202504291030_202504291830_zone25_frame3": {
+   "split": "train",
+   "group": "2025-04-29"
+  },
+  "MTG_202504291130_202504291930_zone23_frame3": {
+   "split": "train",
+   "group": "2025-04-29"
+  },
+  "MTG_202504291550_202504292350_zone35_frame4": {
+   "split": "train",
+   "group": "2025-04-29"
+  },
+  "MTG_202504300000_202504300800_zone26_frame4": {
+   "split": "test",
+   "group": "2025-04-30"
+  },
+  "MTG_202504300010_202504300810_zone23_frame5": {
+   "split": "test",
+   "group": "2025-04-30"
+  },
+  "MTG_202504300200_202504301000_zone30_frame4": {
+   "split": "test",
+   "group": "2025-04-30"
+  },
+  "MTG_202504300300_202504301100_zone28_frame4": {
+   "split": "test",
+   "group": "2025-04-30"
+  },
+  "MTG_202504301550_202504302350_zone34_frame2": {
+   "split": "test",
+   "group": "2025-04-30"
+  },
+  "MTG_202505020000_202505020800_zone25_frame0": {
+   "split": "train",
+   "group": "2025-05-02"
+  },
+  "MTG_202505020600_202505021400_zone23_frame0": {
+   "split": "train",
+   "group": "2025-05-02"
+  },
+  "MTG_202505030300_202505031100_zone25_frame1": {
+   "split": "train",
+   "group": "2025-05-03"
+  },
+  "MTG_202505032330_202505040730_zone27_frame2": {
+   "split": "train",
+   "group": "2025-05-03"
+  },
+  "MTG_202505040100_202505040900_zone28_frame4": {
+   "split": "val",
+   "group": "2025-05-04"
+  },
+  "MTG_202505040700_202505041500_zone28_frame2": {
+   "split": "train",
+   "group": "2025-05-03"
+  },
+  "MTG_202505050500_202505051300_zone30_frame5": {
+   "split": "test",
+   "group": "2025-05-05"
+  },
+  "MTG_202505051200_202505052000_zone28_frame2": {
+   "split": "test",
+   "group": "2025-05-05"
+  },
+  "MTG_202505070000_202505070800_zone30_frame4": {
+   "split": "train",
+   "group": "2025-05-07"
+  },
+  "MTG_202505080400_202505081200_zone30_frame3": {
+   "split": "train",
+   "group": "2025-05-08"
+  },
+  "MTG_202505090000_202505090800_zone31_frame4": {
+   "split": "train",
+   "group": "2025-05-09"
+  },
+  "MTG_202505090100_202505090900_zone32_frame3": {
+   "split": "train",
+   "group": "2025-05-09"
+  },
+  "MTG_202505100000_202505100800_zone23_frame0": {
+   "split": "train",
+   "group": "2025-05-10"
+  },
+  "MTG_202505100000_202505100800_zone27_frame1": {
+   "split": "train",
+   "group": "2025-05-10"
+  },
+  "MTG_202505110000_202505110800_zone28_frame1": {
+   "split": "train",
+   "group": "2025-05-11"
+  },
+  "MTG_202505110000_202505110800_zone32_frame4": {
+   "split": "train",
+   "group": "2025-05-11"
+  },
+  "MTG_202505110000_202505110800_zone33_frame5": {
+   "split": "train",
+   "group": "2025-05-11"
+  },
+  "MTG_202505110000_202505110800_zone34_frame5": {
+   "split": "train",
+   "group": "2025-05-11"
+  },
+  "MTG_202505110500_202505111300_zone26_frame0": {
+   "split": "train",
+   "group": "2025-05-11"
+  },
+  "MTG_202505110500_202505111300_zone32_frame2": {
+   "split": "train",
+   "group": "2025-05-11"
+  },
+  "MTG_202505120000_202505120800_zone23_frame0": {
+   "split": "test",
+   "group": "2025-05-12"
+  },
+  "MTG_202506010000_202506010800_zone26_frame3": {
+   "split": "train",
+   "group": "2025-06-01"
+  },
+  "MTG_202506010400_202506011200_zone29_frame3": {
+   "split": "train",
+   "group": "2025-06-01"
+  },
+  "MTG_202506030200_202506031000_zone27_frame3": {
+   "split": "train",
+   "group": "2025-06-03"
+  },
+  "MTG_202506030500_202506031300_zone30_frame3": {
+   "split": "train",
+   "group": "2025-06-03"
+  },
+  "MTG_202506070500_202506071300_zone30_frame3": {
+   "split": "test",
+   "group": "2025-06-07"
+  },
+  "MTG_202506090530_202506091330_zone31_frame4": {
+   "split": "train",
+   "group": "2025-06-09"
+  },
+  "MTG_202506090710_202506091510_zone29_frame4": {
+   "split": "train",
+   "group": "2025-06-09"
+  },
+  "MTG_202506161450_202506162250_zone23_frame0": {
+   "split": "train",
+   "group": "2025-06-16"
+  },
+  "MTG_202506211050_202506211850_zone28_frame3": {
+   "split": "val",
+   "group": "2025-06-21"
+  },
+  "MTG_202506270130_202506270930_zone29_frame4": {
+   "split": "train",
+   "group": "2025-06-27"
+  },
+  "MTG_202509011200_202509012000_zone31_frame3": {
+   "split": "train",
+   "group": "2025-09-01"
+  },
+  "MTG_202509011550_202509012350_zone28_frame3": {
+   "split": "train",
+   "group": "2025-09-01"
+  },
+  "MTG_202509020000_202509020800_zone28_frame4": {
+   "split": "train",
+   "group": "2025-09-02"
+  },
+  "MTG_202509020300_202509021100_zone26_frame5": {
+   "split": "train",
+   "group": "2025-09-02"
+  },
+  "MTG_202509021550_202509022350_zone30_frame4": {
+   "split": "train",
+   "group": "2025-09-02"
+  },
+  "MTG_202509030400_202509031200_zone23_frame0": {
+   "split": "test",
+   "group": "2025-09-03"
+  },
+  "MTG_202509040000_202509040800_zone29_frame3": {
+   "split": "train",
+   "group": "2025-09-04"
+  },
+  "MTG_202509041120_202509041920_zone33_frame1": {
+   "split": "train",
+   "group": "2025-09-04"
+  },
+  "MTG_202509050000_202509050800_zone28_frame3": {
+   "split": "val",
+   "group": "2025-09-05"
+  },
+  "MTG_202509050420_202509051220_zone31_frame3": {
+   "split": "val",
+   "group": "2025-09-05"
+  },
+  "MTG_202509060500_202509061300_zone28_frame2": {
+   "split": "train",
+   "group": "2025-09-06"
+  },
+  "MTG_202509061000_202509061800_zone32_frame0": {
+   "split": "train",
+   "group": "2025-09-06"
+  },
+  "MTG_202509070710_202509071510_zone23_frame3": {
+   "split": "train",
+   "group": "2025-09-07"
+  },
+  "MTG_202509071550_202509072350_zone26_frame4": {
+   "split": "train",
+   "group": "2025-09-07"
+  },
+  "MTG_202509080200_202509081000_zone32_frame5": {
+   "split": "train",
+   "group": "2025-09-08"
+  },
+  "MTG_202509081200_202509082000_zone37_frame1": {
+   "split": "train",
+   "group": "2025-09-08"
+  },
+  "MTG_202509090200_202509091000_zone33_frame3": {
+   "split": "val",
+   "group": "2025-09-09"
+  },
+  "MTG_202509090700_202509091500_zone26_frame4": {
+   "split": "val",
+   "group": "2025-09-09"
+  },
+  "MTG_202509100000_202509100800_zone28_frame3": {
+   "split": "test",
+   "group": "2025-09-10"
+  },
+  "MTG_202509101500_202509102300_zone31_frame2": {
+   "split": "test",
+   "group": "2025-09-10"
+  },
+  "MTG_202509110650_202509111450_zone26_frame3": {
+   "split": "train",
+   "group": "2025-09-11"
+  },
+  "MTG_202509111200_202509111800_zone23_frame4": {
+   "split": "train",
+   "group": "2025-09-11"
+  },
+  "MTG_202509150000_202509150800_zone29_frame3": {
+   "split": "train",
+   "group": "2025-09-15"
+  },
+  "MTG_202509151000_202509151800_zone31_frame2": {
+   "split": "train",
+   "group": "2025-09-15"
+  },
+  "MTG_202509200000_202509200800_zone33_frame5": {
+   "split": "test",
+   "group": "2025-09-20"
+  },
+  "MTG_202509200800_202509201600_zone35_frame3": {
+   "split": "test",
+   "group": "2025-09-20"
+  },
+  "MTG_202509231400_202509232000_zone37_frame2": {
+   "split": "train",
+   "group": "2025-09-23"
+  },
+  "MTG_202509231550_202509232350_zone30_frame1": {
+   "split": "train",
+   "group": "2025-09-23"
+  },
+  "MTG_202509261430_202509262230_zone24_frame0": {
+   "split": "val",
+   "group": "2025-09-26"
+  },
+  "MTG_202509261500_202509262300_zone28_frame3": {
+   "split": "val",
+   "group": "2025-09-26"
+  },
+  "MTI1_20241104_1100_zone31_frame4": {
+   "split": "train",
+   "group": "2024-11-04"
+  },
+  "MTI1_20250205_1540_zone25_frame3": {
+   "split": "test",
+   "group": "2025-02-05"
+  },
+  "MTI1_20250208_0910_zone32_frame4": {
+   "split": "train",
+   "group": "2025-02-08"
+  },
+  "MTI1_20250209_0740_zone29_frame3": {
+   "split": "train",
+   "group": "2025-02-09"
+  },
+  "MTI1_20250211_0630_zone33_frame3": {
+   "split": "train",
+   "group": "2025-02-11"
+  },
+  "MTI1_20250213_0830_zone37_frame4": {
+   "split": "train",
+   "group": "2025-02-13"
+  },
+  "MTI1_20250213_0850_zone29_frame3": {
+   "split": "train",
+   "group": "2025-02-13"
+  },
+  "MTI1_20250218_0040_zone23_frame2": {
+   "split": "val",
+   "group": "2025-02-18"
+  },
+  "MTI1_20250224_1230_zone29_frame3": {
+   "split": "train",
+   "group": "2025-02-24"
+  },
+  "MTI1_20250301_0010_zone35_frame3": {
+   "split": "train",
+   "group": "2025-03-01"
+  },
+  "MTI1_20250301_0300_zone32_frame5": {
+   "split": "train",
+   "group": "2025-03-01"
+  },
+  "MTI1_20250301_1700_zone29_frame3": {
+   "split": "train",
+   "group": "2025-03-01"
+  },
+  "MTI1_20250302_1400_zone23_frame2": {
+   "split": "train",
+   "group": "2025-03-02"
+  },
+  "MTI1_20250304_2320_zone26_frame3": {
+   "split": "train",
+   "group": "2025-03-04"
+  },
+  "MTI1_20250306_0210_zone25_frame2": {
+   "split": "val",
+   "group": "2025-03-06"
+  },
+  "MTI1_20250312_0000_zone36_frame2": {
+   "split": "train",
+   "group": "2025-03-12"
+  },
+  "MTI1_20250317_1000_zone24_frame3": {
+   "split": "train",
+   "group": "2025-03-17"
+  },
+  "MTI1_20250324_1740_zone32_frame4": {
+   "split": "test",
+   "group": "2025-03-24"
+  },
+  "MTI1_20250329_0000_zone29_frame3": {
+   "split": "train",
+   "group": "2025-03-29"
+  }
+ }
+}

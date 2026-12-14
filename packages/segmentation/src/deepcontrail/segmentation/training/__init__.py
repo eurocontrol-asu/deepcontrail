@@ -13,6 +13,7 @@ from deepcontrail.segmentation.training.module import SegmentationModule
 from deepcontrail.segmentation.training.run import (
     TrainingRun,
     build_dataloaders,
+    build_eval_loader,
     build_logger,
     default_run_name,
     prepare_training,
@@ -25,6 +26,7 @@ __all__ = [
     "TrainingConfig",
     "TrainingRun",
     "build_dataloaders",
+    "build_eval_loader",
     "build_logger",
     "default_run_name",
     "evaluate_ensemble",

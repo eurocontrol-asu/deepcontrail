@@ -62,6 +62,24 @@ def test_training_config_default_gradient_clip_val_is_none() -> None:
     assert cfg.gradient_clip_val is None
 
 
+def test_training_config_init_from_defaults_to_none() -> None:
+    cfg = TrainingConfig()
+
+    assert cfg.init_from is None, "training starts from the encoder's weights by default"
+    assert cfg.init_revision is None
+
+
+def test_training_config_gradient_checkpointing_defaults_to_false() -> None:
+    cfg = TrainingConfig()
+
+    assert cfg.gradient_checkpointing is False, "activation recompute is off by default"
+
+
+def test_training_config_init_revision_without_init_from_raises() -> None:
+    with pytest.raises(ValidationError, match="init_from"):
+        TrainingConfig(init_revision="v0.1.0")  # a revision needs something to revise
+
+
 # --- Frozen ---
 
 
@@ -263,6 +281,22 @@ def test_training_config_rejects_an_unknown_field() -> None:
         TrainingConfig.from_dict({"epoch": 5})  # typo of "epochs"
 
 
+def test_data_config_rejects_the_old_context_frames_key() -> None:
+    """The data option was renamed to neighbour_frames; the old key is now rejected."""
+    from deepcontrail.segmentation.config import SegmentationDataConfig
+
+    with pytest.raises(ValidationError, match="context_frames"):
+        SegmentationDataConfig.model_validate(
+            {
+                "root": "/data/x",
+                "false_color": RECIPE,
+                "split": "train",
+                "image_size": 32,
+                "context_frames": 1,
+            }
+        )
+
+
 def test_load_configs_rejects_an_unknown_section(tmp_path) -> None:
     path = tmp_path / "experiment.yaml"
     path.write_text(yaml.dump({"data": {}, "model": {}, "trainig": {"epochs": 3}}))
@@ -286,3 +320,44 @@ def test_load_configs_accepts_a_cli_namespace_with_other_flags() -> None:
     configs = load_configs(reference, args)
 
     assert configs[0].root == "/data/x", "a CLI namespace may carry flags load_configs ignores"
+
+
+def test_mtg_reference_config_loads_with_a_fed_validation_and_test_memory() -> None:
+    reference = Path(__file__).resolve().parents[2] / "configs" / "mtg.yaml"
+
+    train, val, test, model, _loss, training, *_ = load_configs(reference, {"data_root": "/data/x"})
+
+    assert (train.memory_prior, val.memory_prior, test.memory_prior) == (
+        "labels",
+        "feed",
+        "feed",
+    ), (
+        "training reads the previous label; validation and test feed the model's own maps, so the "
+        "threshold chosen on validation applies to test"
+    )
+    assert model.track_memory, "the MTG model takes its previous prediction as a memory"
+    assert model.memory_follows_flow, "and moves it with the motion it finds"
+    assert training.init_from == "eurocontrol-asu/deepcontrail-segmentation-goes", (
+        "the MTG model starts from the published GOES-16 model"
+    )
+
+
+@pytest.mark.parametrize(
+    ("memory", "expected"),
+    [({"memory_prior": "labels", "memory_validation": "empty"}, "empty"), ({}, "none")],
+)
+def test_load_configs_scores_test_with_the_memory_of_the_validation(
+    tmp_path, memory: dict, expected: str
+) -> None:
+    yaml_data = {
+        "data": {"root": "/data/x", "false_color": RECIPE, "split": "train", **memory},
+        "model": {"architecture": "Unet", "encoder_name": "resnet18"},
+        "loss": {"name": "bce"},
+        "training": {"epochs": 2},
+    }
+
+    _train, val, test, *_ = load_configs(_write_config(tmp_path, yaml_data), {})
+
+    assert val.memory_prior == test.memory_prior == expected, (
+        "test is scored with the validation's memory (an empty one, or none without memory)"
+    )

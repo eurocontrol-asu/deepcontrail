@@ -4,7 +4,9 @@ Two levels:
 
 - **fast** (default): the two metadata files, and file names only — every labelled
   scene has the label files its declared labels need, no label lacks its scene,
-  record counts and ``splits_*.txt`` match what is on disk.
+  record counts and ``splits_*.txt`` match what is on disk, ``metadata/neighbours.json``
+  links stay within one split and are symmetric, and ``splits_val.txt`` (if present) lists
+  only labelled train scenes.
 - **deep** (``deep=True``): additionally reads every file — band arrays load, are
   float32 with the manifest's channels and finite; masks match their scene's size
   and hold valid values; all scenes share one size.
@@ -27,12 +29,14 @@ from PIL import Image
 from deepcontrail.core.contract import (
     BAND_MANIFEST_PATH,
     DATASET_INFO_PATH,
+    NEIGHBOURS_PATH,
     BandManifest,
     DatasetContractError,
     DatasetInfo,
     Label,
     read_band_manifest,
     read_dataset_info,
+    read_neighbours,
     scene_stems,
 )
 from deepcontrail.core.readers import instance_mask_problem
@@ -111,6 +115,10 @@ def validate_dataset(
 ) -> ValidationReport:
     """Check ``root`` against the DeepContrail dataset format v1.
 
+    Besides the fast file-name checks, this also checks the two temporal-format files:
+    ``metadata/neighbours.json`` (its links exist, stay within one split and are symmetric) and
+    ``splits_val.txt`` when present (its ids are a subset of the labelled train scenes).
+
     Parameters
     ----------
     root
@@ -152,6 +160,9 @@ def validate_dataset(
 
     for split, scenes in scenes_by_split.items():
         issues += _check_split_files(root, split, scenes, info)
+
+    issues += _check_neighbours(root)
+    issues += _check_val_list(root, scenes_by_split)
 
     if deep:
         issues += _check_contents(root, scenes_by_split, manifest, info, workers)
@@ -199,6 +210,130 @@ def _check_split_files(root: Path, split: str, scenes: list[str], info: DatasetI
     if split_list.is_file() and sorted(split_list.read_text(encoding="utf-8").split()) != scenes:
         msg = f"does not list the {len(scenes)} labelled scenes of spectral_bands/{split}/"
         issues.append(Issue(split_list.name, "split-list", msg))
+    return issues
+
+
+def _check_neighbours(root: Path) -> list[Issue]:
+    """Check ``metadata/neighbours.json``: links exist, stay in one split, are symmetric.
+
+    No issue when the file is absent — a dataset without temporal context. A malformed file yields
+    one ``neighbours-file`` issue and stops. Otherwise, per entry (``{scene: (prev, next)}``): a
+    key, ``prev`` or ``next`` that is not a scene on disk is ``neighbour-missing``; a link to the
+    other split is ``neighbour-split`` (a train/test leak); a link between a ``splits_val.txt``
+    scene and another train scene is ``neighbour-val`` (training frames would reach the
+    validation as neighbour frames); a self link is ``neighbour-self``; and a
+    one-way link (``a.next == b`` but ``b.prev != a``, or ``b`` has no entry) is
+    ``neighbour-asymmetric``. The scene universe is every ``spectral_bands/{train,test}/*.npy``
+    stem, declared context frames included, so a GOES-style ``temporal: true`` layout is not
+    flagged.
+
+    Parameters
+    ----------
+    root
+        Dataset root.
+    """
+    try:
+        neighbours = read_neighbours(root)
+    except DatasetContractError as exc:
+        return [Issue(NEIGHBOURS_PATH, "neighbours-file", str(exc))]
+    if neighbours is None:
+        return []
+
+    train_all = scene_stems(root / "spectral_bands" / "train", ".npy")
+    test_all = scene_stems(root / "spectral_bands" / "test", ".npy")
+    universe = set(train_all) | set(test_all)
+    split_of: dict[str, str] = {}
+    for stem in train_all:
+        split_of.setdefault(stem, "train")
+    for stem in test_all:
+        split_of.setdefault(stem, "test")
+    # Read raw: a malformed list is reported by _check_val_list, not here.
+    val_path = root / "splits_val.txt"
+    val_ids = set(val_path.read_text(encoding="utf-8").split()) if val_path.is_file() else set()
+
+    issues: list[Issue] = []
+    for key in sorted(neighbours):
+        prev, nxt = neighbours[key]
+        missing = [key] if key not in universe else []
+        missing += [link for link in (prev, nxt) if link is not None and link not in universe]
+        if missing:
+            msg = (
+                f"{missing} referenced in metadata/neighbours.json (entry {key!r}) are not "
+                "scenes in spectral_bands/"
+            )
+            issues.append(Issue(NEIGHBOURS_PATH, "neighbour-missing", msg))
+            continue
+        key_split = split_of[key]
+        for _side, link in (("prev", prev), ("next", nxt)):
+            if link is not None and split_of[link] != key_split:
+                msg = (
+                    f"scene {key!r} in {key_split} links to {link!r} in {split_of[link]}; a "
+                    "sequence must not span the train/test split (train/test leakage)"
+                )
+                issues.append(Issue(NEIGHBOURS_PATH, "neighbour-split", msg))
+            elif (
+                link is not None and key_split == "train" and (key in val_ids) != (link in val_ids)
+            ):
+                part, other = ("val", "train") if key in val_ids else ("train", "val")
+                msg = (
+                    f"scene {key!r} ({part}) links to {link!r} ({other}); a sequence must not span "
+                    "the train/validation boundary of splits_val.txt (training frames would be "
+                    "validation frames' neighbours)"
+                )
+                issues.append(Issue(NEIGHBOURS_PATH, "neighbour-val", msg))
+        for side, link in (("prev", prev), ("next", nxt)):
+            if link == key:
+                msg = f"scene {key!r} lists itself as its own {side}"
+                issues.append(Issue(NEIGHBOURS_PATH, "neighbour-self", msg))
+        if nxt is not None and nxt != key:
+            back = neighbours.get(nxt)
+            if back is None or back[0] != key:
+                msg = (
+                    f"scene {key!r} lists {nxt!r} as its next, but {nxt!r} does not list {key!r} "
+                    "as its prev (neighbours must be symmetric)"
+                )
+                issues.append(Issue(NEIGHBOURS_PATH, "neighbour-asymmetric", msg))
+        if prev is not None and prev != key:
+            back = neighbours.get(prev)
+            if back is None or back[1] != key:
+                msg = (
+                    f"scene {key!r} lists {prev!r} as its prev, but {prev!r} does not list {key!r} "
+                    "as its next (neighbours must be symmetric)"
+                )
+                issues.append(Issue(NEIGHBOURS_PATH, "neighbour-asymmetric", msg))
+    return issues
+
+
+def _check_val_list(root: Path, scenes_by_split: dict[str, list[str]]) -> list[Issue]:
+    """Check ``splits_val.txt`` (if present): ids are labelled train scenes, none repeated.
+
+    ``splits_val.txt`` fixes the validation scenes, a subset of ``train/`` on disk; an id that is
+    not a labelled train scene (a test scene, or a phantom) is ``val-list``, and a repeated id is
+    ``val-list`` too. Absent file: no issue. Read raw rather than through ``read_stem_list``, which
+    would raise on the very duplicate this check must report.
+
+    Parameters
+    ----------
+    root
+        Dataset root.
+    scenes_by_split
+        Labelled scenes per split, as built by ``validate_dataset``.
+    """
+    val_path = root / "splits_val.txt"
+    if not val_path.is_file():
+        return []
+    train = set(scenes_by_split.get("train", []))
+    issues: list[Issue] = []
+    seen: set[str] = set()
+    for id_ in val_path.read_text(encoding="utf-8").split():
+        if id_ in seen:
+            msg = f"id {id_!r} appears more than once in splits_val.txt"
+            issues.append(Issue("splits_val.txt", "val-list", msg))
+            continue
+        seen.add(id_)
+        if id_ not in train:
+            msg = f"id {id_!r} in splits_val.txt is not a labelled scene of spectral_bands/train/"
+            issues.append(Issue("splits_val.txt", "val-list", msg))
     return issues
 
 
@@ -253,7 +388,10 @@ def _check_scene(
         msg = f"expected float32 (H, W, {n}), got {bands.dtype} {bands.shape}"
         issues.append(Issue(band_path, "bands", msg))
         return issues, None
-    if not np.isfinite(bands).all():
+    if manifest.nodata == "nan":
+        if np.isinf(bands).any():
+            issues.append(Issue(band_path, "bands", "contains infinite values"))
+    elif not np.isfinite(bands).all():
         issues.append(Issue(band_path, "bands", "contains NaN or infinite values"))
     hw = tuple(bands.shape[:2])
 

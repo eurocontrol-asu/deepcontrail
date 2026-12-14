@@ -6,6 +6,41 @@ All notable changes to DeepContrail are listed here. The format follows
 
 ## [Unreleased]
 
+Temporal and track-memory segmentation models, for satellites that image the same area every few
+minutes, such as MTG-I1 FCI, and the tools to train and evaluate them on whole frames.
+
+### Added
+
+- `deepcontrail-core`: `val_ids` fixes the validation scenes with a list (for example whole days);
+  `bands.json` can declare `"nodata": "nan"`, and `FalseColorConfig.nan_fill` fills those pixels
+  in the composite; the optional `metadata/neighbours.json` links each frame to its previous and
+  next one (`read_neighbours`, `context_ids`).
+- `deepcontrail-segmentation`:
+  - `predict` takes scenes larger than the model's input: overlapping tiles, blended.
+  - Training on random crops of large scenes (`data.crop_size`), validation on their tiles.
+  - `training.init_from` starts from a pretrained model or a checkpoint (recorded in the bundle's
+    provenance); `training.gradient_checkpointing` trades ~20% time for much less GPU memory.
+  - Temporal models: neighbour frames through the same encoder, merged per scale
+    (`model.temporal_fusion: features`), after a learned alignment
+    (`model.temporal_alignment: correlation`).
+  - Track memory: the previous frame's prediction as an input (`model.track_memory`,
+    `model.memory_follows_flow`, `predict(..., memory=...)`), trained on corrupted previous labels
+    (`data.memory_prior`, `data.memory_corruption`) and validated on its own predictions
+    (`data.memory_validation: feed`). The README describes the input contract and its measured
+    limits.
+  - `predict_sequence` predicts a time-ordered sequence with a temporal or track-memory bundle:
+    one map per frame, neighbour frames stacked and each frame fed the previous one's map.
+  - Pretrained bundles record a `format_version`: 1 stays readable by 0.3.x, 2 is written for a
+    temporal / track-memory / NaN-fill bundle and needs `>= 0.4`; a bundle newer than the library
+    is refused with a clear message. The temporal / track-memory model is now re-entrant (the
+    previous frame's flow is passed in, not kept on the module).
+  - `configs/mtg.yaml`, the MTG reference configuration; `scripts/export_predictions.py` and
+    `scripts/evaluate_scenes.py` predict and score whole scenes, sequences in time order.
+- `deepcontrail-contraillife` (tools/contraillife): converter from
+  [ContrailLife](https://doi.org/10.5281/zenodo.25023634), the MTG-I1 FCI contrail sequences, to the
+  dataset format, with the whole-day split the MTG model was trained on
+  (`deepcontrail-convert-contraillife`).
+
 ### Fixed
 
 - Validation during training no longer keeps every batch's predictions and masks until the end
@@ -14,6 +49,21 @@ All notable changes to DeepContrail are listed here. The format follows
 - `prepare_training()`, and so `train()`, no longer sets PyTorch's float32 matmul precision for
   the rest of the process: `TrainingRun.fit()` trains at `"medium"` and then restores the
   caller's setting, even if training fails. The training script still runs at `"medium"`.
+- `deepcontrail-segmentation` training notices (initial weights, gradient checkpointing, nesting
+  pretrained weights) go to the module logger at INFO instead of stdout, so `train()` no longer
+  writes to the console; the `deepcontrail-train` CLI still shows them.
+- `scripts/export_predictions.py` refuses a rerun into an `--out` that already holds maps from a
+  different bundle, config, split, TTA or memory mode — or maps with no manifest — instead of
+  silently mixing two models in one directory.
+- `scripts/evaluate_scenes.py` warns on stderr when it scores a test split without `--threshold`:
+  the best-threshold line it reports over the sweep is optimistic on test.
+
+### Changed
+
+- The GOES-16 model moves to the Hugging Face repository
+  [`eurocontrol-asu/deepcontrail-segmentation-goes`](https://huggingface.co/eurocontrol-asu/deepcontrail-segmentation-goes),
+  next to the new `eurocontrol-asu/deepcontrail-segmentation-mtg`. The weights and the `v0.1.0`
+  tag are unchanged, and the old name `eurocontrol-asu/deepcontrail-segmentation` still works.
 
 ## [0.3.1] - 2026-11-23
 

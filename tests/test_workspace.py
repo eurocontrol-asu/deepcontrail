@@ -39,6 +39,7 @@ def test_workspace_has_the_expected_members():
         "deepcontrail-core",
         "deepcontrail-segmentation",
         "deepcontrail-instance",
+        "deepcontrail-contraillife",
         "deepcontrail-opencontrails",
     }
 
@@ -170,6 +171,82 @@ def test_member_does_not_pin_dependencies_exactly(member: Path):
     pinned = [d for d in dependencies if "==" in d]
 
     assert pinned == [], f"an exact pin blocks pip on other Python versions and platforms: {pinned}"
+
+
+# Import name -> distribution name, where they differ.
+_DISTRIBUTION_OF = {
+    "PIL": "pillow",
+    "yaml": "pyyaml",
+    "sklearn": "scikit-learn",
+    "cv2": "opencv-python",
+    "pytorch_lightning": "pytorch-lightning",
+    "lightning": "pytorch-lightning",
+    "segmentation_models_pytorch": "segmentation-models-pytorch",
+}
+
+
+def _requirement_name(requirement: str) -> str:
+    """Return the normalised distribution name of a PEP 508 requirement string."""
+    name = re.split(r"[\s\[<>=!~;]", requirement, maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _imported_top_level_modules(src: Path) -> set[str]:
+    """Return the top-level modules imported at run time under ``src`` (absolute imports).
+
+    Imports inside ``if TYPE_CHECKING:`` blocks are skipped: they only serve type hints.
+    """
+    import ast
+
+    def _is_type_checking(test: ast.expr) -> bool:
+        return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+            isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+        )
+
+    names: set[str] = set()
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, ast.If) and _is_type_checking(node.test):
+            for child in node.orelse:
+                _visit(child)
+            return
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.split(".")[0])
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    for path in src.rglob("*.py"):
+        _visit(ast.parse(path.read_text(encoding="utf-8")))
+    return names
+
+
+@pytest.mark.parametrize("member", MEMBERS, ids=lambda m: m.name)
+def test_member_declares_every_third_party_module_it_imports(member: Path):
+    import sys
+
+    project = _project(member)["project"]
+    declared = {_requirement_name(r) for r in project.get("dependencies", [])}
+    for extra in project.get("optional-dependencies", {}).values():
+        declared |= {_requirement_name(r) for r in extra}
+    imported = _imported_top_level_modules(member / "src")
+
+    third_party = sorted(
+        name
+        for name in imported
+        if name not in sys.stdlib_module_names and name != "deepcontrail" and name != "__future__"
+    )
+    undeclared = [
+        name
+        for name in third_party
+        if _requirement_name(_DISTRIBUTION_OF.get(name, name)) not in declared
+    ]
+
+    assert undeclared == [], (
+        f"{member.name} imports {undeclared} without declaring them (dependencies or an extra): "
+        "they are only present because another package pulls them in"
+    )
 
 
 def test_members_share_one_build_backend_requirement():

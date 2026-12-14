@@ -14,8 +14,16 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from deepcontrail.core.contract import read_band_manifest, read_dataset_info, scene_stems
-from deepcontrail.core.false_color import check_false_color, load_spectral_false_color
+from deepcontrail.core.contract import (
+    NEIGHBOURS_PATH,
+    DatasetContractError,
+    context_ids,
+    read_band_manifest,
+    read_dataset_info,
+    read_neighbours,
+    scene_stems,
+)
+from deepcontrail.core.false_color import check_false_color, false_color_from_spectral
 from deepcontrail.core.readers import (
     binarize_mask,
     load_mask,
@@ -23,8 +31,10 @@ from deepcontrail.core.readers import (
     to_numpy,
     validate_binary_mask,
 )
-from deepcontrail.core.splits import context_frames, partition_stems
+from deepcontrail.core.splits import context_frames, partition_stems, read_stem_list
+from deepcontrail.segmentation.memory_prior import corrupt_memory
 from deepcontrail.segmentation.tensors import to_tensors, to_tensors_soft
+from deepcontrail.segmentation.tiling import tile_origins
 
 if TYPE_CHECKING:
     import albumentations as A
@@ -60,6 +70,21 @@ class SegmentationDataset:
         check_false_color(config.false_color, self.manifest)
         self._warn_on_pixel_shift_mismatch()
 
+        # Temporal context: stack the composites of the k frames before and after each scene, and
+        # the label memory reads the previous frame — both are linked by neighbours.json. Read the
+        # neighbours once here; a neighbour_frames > 0 config or a label memory needs the file.
+        self._neighbour_k = config.neighbour_frames
+        self._neighbours: dict[str, tuple[str | None, str | None]] = {}
+        if self._neighbour_k > 0 or config.memory_prior in ("labels", "feed"):
+            neighbours = read_neighbours(self._root)
+            if neighbours is None:
+                msg = (
+                    f"{self._root / NEIGHBOURS_PATH}: missing; neighbour_frames={self._neighbour_k}"
+                    f" and memory_prior={config.memory_prior!r} need metadata/neighbours.json"
+                )
+                raise DatasetContractError(msg)
+            self._neighbours = neighbours
+
         img_subdir = "spectral_bands"
         mask_subdir = "probability_masks" if config.mask_type == "probability" else "semantic_masks"
         ds = "test" if config.split == "test" else "train"
@@ -70,10 +95,36 @@ class SegmentationDataset:
 
         self._stem_dirs: dict[str, tuple[Path, Path]] = {}
         self.stems = self._discover_stems()
-        self.native_size = self._native_size()
+        self.scene_size = self._native_size()
+        if config.crop_size is not None and config.crop_size > self.scene_size:
+            msg = (
+                f"crop_size {config.crop_size} is larger than the scenes "
+                f"({self.scene_size} px) of {self._root}"
+            )
+            raise ValueError(msg)
+        # The model's native size is the crop when cropping, otherwise the whole scene.
+        self.native_size = config.crop_size or self.scene_size
         self._aug_transform, self._resize_transform = self._build_transform()
         # DataLoader worker the augmentation was last reseeded for (None: main process).
         self._augmentation_worker: int | None = None
+        # Tiles covering each scene, (stem index, row0, col0): non-overlapping, for validation and
+        # test with crop_size (training draws random crops instead). Empty otherwise.
+        self._tiles: list[tuple[int, int, int]] = []
+        if config.crop_size is not None and config.split != "train":
+            origins = tile_origins(self.scene_size, config.crop_size, config.crop_size)
+            for stem_index, _stem in enumerate(self.stems):
+                for row0 in origins:
+                    for col0 in origins:
+                        self._tiles.append((stem_index, row0, col0))
+        # Random-crop stream for training with crop_size (reseeded per DataLoader worker).
+        self._crop_rng = np.random.default_rng(config.seed)
+        # Random stream of the training-time memory corruption (reseeded per DataLoader worker).
+        self._memory_rng = np.random.default_rng(config.seed + 1)
+        # Fed validation memory: each item's previous-frame item and its position in its sequence.
+        self._feed_prev: list[int] = []
+        self._feed_position: list[int] = []
+        if config.memory_prior == "feed":
+            self._link_items_in_time()
 
     def _reseed_augmentation_in_worker(self) -> None:
         """Give each DataLoader worker its own augmentation stream.
@@ -93,7 +144,12 @@ class SegmentationDataset:
             return
         from deepcontrail.segmentation.transforms import seed_augmentation
 
-        seed_augmentation(self._aug_transform, info.seed)  # type: ignore[arg-type]
+        # Without augmentation there is nothing to seed, but the random-crop stream still needs
+        # its own per-worker generator so workers do not draw the same crops.
+        if self._aug_transform is not None:
+            seed_augmentation(self._aug_transform, info.seed)  # type: ignore[arg-type]
+        self._crop_rng = np.random.default_rng(info.seed)
+        self._memory_rng = np.random.default_rng(info.seed + 1)
         self._augmentation_worker = info.id
 
     def _warn_on_pixel_shift_mismatch(self) -> None:
@@ -117,6 +173,9 @@ class SegmentationDataset:
         ``"test"`` returns every stem in ``test/``.  ``"train"`` and ``"val"``
         both read from ``train/`` and split deterministically:
 
+        * When ``val_ids`` is set, it takes precedence over ``fold`` and
+          ``val_fraction``: validation is exactly those scene ids (sorted),
+          training their complement.
         * When ``fold`` is set, k-fold CV partitioning (modular arithmetic)
           takes precedence.
         * Otherwise ``val_fraction`` determines the split — stems are
@@ -129,6 +188,7 @@ class SegmentationDataset:
             for stem in scanned:
                 self._stem_dirs[stem] = (img_dir, mask_dir)
             all_stems.extend(scanned)
+        val_ids_path = self.config.val_ids_path()
         return partition_stems(
             all_stems,
             self.config.split,
@@ -136,6 +196,7 @@ class SegmentationDataset:
             val_fraction=self.config.val_fraction,
             fold=self.config.fold,
             num_folds=self.config.num_folds,
+            val_stems=read_stem_list(val_ids_path) if val_ids_path is not None else None,
         )
 
     def _scan_stems(self, image_dir: Path, mask_dir: Path) -> list[str]:
@@ -172,6 +233,140 @@ class SegmentationDataset:
             return self.config.image_size
         arr = np.load(self._image_dir / f"{self.stems[0]}.npy", mmap_mode="r")
         return arr.shape[0]
+
+    def _composite_for(
+        self, stem: str, img_dir: Path, r0: int, c0: int, size: int, width: int | None = None
+    ) -> np.ndarray:
+        """Build the 3-channel composite of one scene's ``[r0:r0+size, c0:c0+width]`` window.
+
+        The bands are memory-mapped and sliced to the window *before* the composite is built, so
+        a large frame (e.g. 1024 px) is never fully read into memory. On a crop the pixel shift's
+        edge padding falls at the crop edge rather than the scene edge. Neighbour frames are read
+        from the same split directory as the centre scene, so this takes only the image directory.
+        """
+        width = size if width is None else width
+        bands = np.load(img_dir / f"{stem}.npy", mmap_mode="r")[r0 : r0 + size, c0 : c0 + width]
+        bands = np.asarray(bands, dtype=np.float32)
+        image = false_color_from_spectral(bands, self.config.false_color, self.manifest)
+        if self.config.pixel_shift != 0.0:
+            image = shift_image(image, self.config.pixel_shift)
+        return image
+
+    def _mask_for(
+        self, stem: str, mask_dir: Path, r0: int, c0: int, size: int, width: int | None = None
+    ) -> np.ndarray:
+        """Read one scene's ``[r0:r0+size, c0:c0+width]`` mask window.
+
+        Binary uint8 for ``semantic_masks``, float32 probabilities for ``probability_masks``.
+        """
+        width = size if width is None else width
+        if self.config.mask_type == "probability":
+            mask_full = np.load(mask_dir / f"{stem}.npy", mmap_mode="r")
+            return np.asarray(mask_full[r0 : r0 + size, c0 : c0 + width], dtype=np.float32)
+        return binarize_mask(load_mask(mask_dir / f"{stem}.png"))[r0 : r0 + size, c0 : c0 + width]
+
+    def _link_items_in_time(self) -> None:
+        """Link every item to the same window of its previous frame, and give its time position.
+
+        The items are the tiles of validation/test, or whole scenes; a random training crop has no
+        fixed window to link. An item without a previous frame among the items gets ``-1``; its
+        position is the number of earlier frames of its sequence among the items.
+        """
+        if not self._tiles and self.config.crop_size is not None and self.config.split == "train":
+            msg = 'memory_prior "feed" needs fixed windows: whole scenes, or validation/test tiles'
+            raise ValueError(msg)
+        items = self._tiles or [(i, 0, 0) for i in range(len(self.stems))]
+        index = {(self.stems[s], r0, c0): k for k, (s, r0, c0) in enumerate(items)}
+        stems = set(self.stems)
+        position: dict[str, int] = {}
+        for stem in self.stems:
+            count, current, seen = 0, stem, {stem}
+            while True:
+                prev = self._neighbours.get(current, (None, None))[0]
+                if prev is None or prev not in stems or prev in seen:
+                    break
+                seen.add(prev)
+                current, count = prev, count + 1
+            position[stem] = count
+        for s, r0, c0 in items:
+            stem = self.stems[s]
+            prev = self._neighbours.get(stem, (None, None))[0]
+            self._feed_prev.append(-1 if prev is None else index.get((prev, r0, c0), -1))
+            self._feed_position.append(position[stem])
+
+    def feed_batches(self, batch_size: int) -> list[list[int]]:
+        """Return validation batches in time order for a fed memory (``memory_prior: feed``).
+
+        Items are grouped by their position in their sequence and each group is cut into batches
+        of at most ``batch_size``: every item's previous frame is predicted in an earlier batch.
+
+        Raises
+        ------
+        ValueError
+            If the dataset is not in ``memory_prior: feed`` mode.
+        """
+        if self.config.memory_prior != "feed":
+            raise ValueError('feed_batches needs memory_prior: "feed"')
+        by_position: dict[int, list[int]] = {}
+        for k, p in enumerate(self._feed_position):
+            by_position.setdefault(p, []).append(k)
+        return [
+            group[i : i + batch_size]
+            for p in sorted(by_position)
+            for group in [by_position[p]]
+            for i in range(0, len(group), batch_size)
+        ]
+
+    def _memory_for(self, stem: str, mask_dir: Path, r0: int, c0: int, size: int) -> np.ndarray:
+        """Return the track-memory window of one item: the previous frame's label, or zeros.
+
+        With ``memory_prior: labels`` it is the previous frame's (``neighbours.json``) label at the
+        same window, float32 in [0, 1]; a sequence start, or a previous frame without a label file,
+        gives zeros. With ``memory_prior: empty`` it is always zeros.
+        """
+        zeros = np.zeros((size, size), np.float32)
+        if self.config.memory_prior != "labels":
+            return zeros
+        prev = self._neighbours.get(stem, (None, None))[0]
+        ext = ".npy" if self.config.mask_type == "probability" else ".png"
+        if prev is None or not (mask_dir / f"{prev}{ext}").exists():
+            return zeros
+        return self._mask_for(prev, mask_dir, r0, c0, size).astype(np.float32)
+
+    def _load_window(
+        self, stem: str, img_dir: Path, mask_dir: Path, r0: int, c0: int, size: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Read one square window of a scene and build its ``(image, mask)`` pair.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(image, mask)``: a float32 ``(size, size, 3)`` composite in ``[0, 1]`` and its
+            ``(size, size)`` mask (binary uint8, or float32 probabilities).
+        """
+        return (
+            self._composite_for(stem, img_dir, r0, c0, size),
+            self._mask_for(stem, mask_dir, r0, c0, size),
+        )
+
+    def _load_pair(
+        self, stem: str, img_dir: Path, mask_dir: Path, r0: int, c0: int, size: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the ``(image, mask)`` of one item: a single composite, or a temporal stack.
+
+        With ``neighbour_frames == 0`` the image is the centre scene's 3-channel composite. With
+        ``neighbour_frames == k > 0`` it stacks the composites of the ``2k+1`` ids of
+        :func:`deepcontrail.core.contract.context_ids` (same window and pixel shift for every
+        frame) along the channel axis into ``(size, size, 3*(2k+1))``. The mask is always the
+        centre scene's, at the same window.
+        """
+        if self._neighbour_k == 0:
+            return self._load_window(stem, img_dir, mask_dir, r0, c0, size)
+        ids = context_ids(stem, self._neighbours, self._neighbour_k)
+        frames = [self._composite_for(cid, img_dir, r0, c0, size) for cid in ids]
+        image = np.concatenate(frames, axis=-1)
+        mask = self._mask_for(stem, mask_dir, r0, c0, size)
+        return image, mask
 
     def _needs_resize(self) -> bool:
         """Whether images must be resized to match ``image_size``.
@@ -211,7 +406,11 @@ class SegmentationDataset:
             raise ImportError(msg) from None
 
         augmentation = (
-            build_augmentation(self.config.augmentation, seed=self.config.seed)  # type: ignore[arg-type]
+            build_augmentation(
+                self.config.augmentation,  # type: ignore[arg-type]
+                seed=self.config.seed,
+                extra_masks=("memory",) if self.config.memory_prior != "none" else (),
+            )
             if has_augmentation
             else None
         )
@@ -219,7 +418,14 @@ class SegmentationDataset:
         return augmentation, image_resize
 
     def __len__(self) -> int:
-        """Return the number of image/mask pairs in this split."""
+        """Return the number of items in this split.
+
+        With ``crop_size`` on a non-train split, each scene contributes one item per covering
+        tile, so the count is the number of tiles. Otherwise it is the number of scenes (on the
+        train split with ``crop_size``, one random crop per scene and epoch).
+        """
+        if self._tiles:
+            return len(self._tiles)
         return len(self.stems)
 
     def __getitem__(self, index: int) -> tuple[Any, Any]:
@@ -232,44 +438,85 @@ class SegmentationDataset:
         Without torch, returns numpy arrays:
         - ``image``: float32 ndarray, shape ``(H, W, C)``, in ``[0, 1]``.
         - ``mask``: uint8 ndarray, shape ``(H, W)``, values in ``{0, 1}``.
-        """
-        stem = self.stems[index]
 
-        img_dir, mask_dir = self._stem_dirs.get(stem, (self._image_dir, self._mask_dir))
-        image = load_spectral_false_color(
-            img_dir / f"{stem}.npy", self.config.false_color, self.manifest
-        )
-        if self.config.pixel_shift != 0.0:
-            image = shift_image(image, self.config.pixel_shift)
-        if self.config.mask_type == "probability":
-            mask = np.load(mask_dir / f"{stem}.npy")
+        With ``memory_prior`` other than ``none`` the image has one more channel, the track
+        memory, last (not normalised).
+        """
+        if self._tiles:
+            # Validation/test with crop_size: the non-overlapping tiles covering each scene.
+            stem_index, r0, c0 = self._tiles[index]
+            stem = self.stems[stem_index]
+            img_dir, mask_dir = self._stem_dirs.get(stem, (self._image_dir, self._mask_dir))
+            size = self.native_size
+        elif self.config.crop_size is not None:
+            # Training with crop_size: a random crop of the scene, drawn afresh for every item.
+            stem = self.stems[index]
+            img_dir, mask_dir = self._stem_dirs.get(stem, (self._image_dir, self._mask_dir))
+            self._reseed_augmentation_in_worker()
+            size = self.native_size
+            r0, c0 = self._crop_rng.integers(0, self.scene_size - self.native_size + 1, size=2)
         else:
-            mask = load_mask(mask_dir / f"{stem}.png")
-            mask = binarize_mask(mask)
+            # Whole scene (no crop_size): the window is the scene itself.
+            stem = self.stems[index]
+            img_dir, mask_dir = self._stem_dirs.get(stem, (self._image_dir, self._mask_dir))
+            r0, c0, size = 0, 0, self.scene_size
+
+        image, mask = self._load_pair(stem, img_dir, mask_dir, r0, c0, size)
+        memory = (
+            self._memory_for(stem, mask_dir, int(r0), int(c0), size)
+            if self.config.memory_prior != "none"
+            else None
+        )
 
         assert image.shape[:2] == mask.shape, (
             f"spatial mismatch at native resolution: image {image.shape[:2]} vs mask {mask.shape}"
         )
 
         # Augmentation runs at native resolution on BOTH image and mask so they
-        # stay aligned and the mask is never upscaled by interpolation.
+        # stay aligned and the mask is never upscaled by interpolation. The memory, when present,
+        # is a third array transformed like the mask (spatial only) so all three stay aligned.
         if self._aug_transform is not None:
             self._reseed_augmentation_in_worker()
-            transformed = self._aug_transform(image=image, mask=mask)
+            if memory is None:
+                transformed = self._aug_transform(image=image, mask=mask)
+            else:
+                transformed = self._aug_transform(image=image, mask=mask, memory=memory)
+                memory = transformed["memory"]
             image = transformed["image"]
             mask = transformed["mask"]
 
-        # The image alone is resized to image_size; the mask stays native.
+        # The image alone is resized to image_size; the mask stays native. The memory, when
+        # present, is resized like the image (bilinear) so it stays aligned with both.
         if self._resize_transform is not None:
             image = self._resize_transform(image=image)["image"]
+            if memory is not None:
+                memory = self._resize_transform(image=memory)["image"]
+
+        if memory is not None and self.config.memory_corruption is not None:
+            # Training only (validation/test carry none): the label looks like a prediction.
+            self._reseed_augmentation_in_worker()
+            memory = corrupt_memory(memory, self.config.memory_corruption, self._memory_rng)
 
         if self.config.mask_type != "probability":
             validate_binary_mask(mask)
 
         try:
-            import torch as _  # noqa: F401
+            import torch
         except ImportError:
-            return to_numpy(image, mask)
+            image_np, mask_np = to_numpy(image, mask)
+            if memory is not None:
+                image_np = np.concatenate([image_np, memory[..., None].astype(np.float32)], axis=-1)
+            if self.config.memory_prior == "feed":
+                return image_np, mask_np, index, self._feed_prev[index]  # type: ignore[return-value]
+            return image_np, mask_np
         if self.config.mask_type == "probability":
-            return to_tensors_soft(image, mask, self.config.normalize)
-        return to_tensors(image, mask, self.config.normalize)
+            image_t, mask_t = to_tensors_soft(image, mask, self.config.normalize)
+        else:
+            image_t, mask_t = to_tensors(image, mask, self.config.normalize)
+        if memory is not None:
+            # A probability map, appended after the normalisation as the last channel.
+            memory_t = torch.from_numpy(np.ascontiguousarray(memory, dtype=np.float32))
+            image_t = torch.cat([image_t, memory_t[None]], dim=0)
+        if self.config.memory_prior == "feed":
+            return image_t, mask_t, index, self._feed_prev[index]  # type: ignore[return-value]
+        return image_t, mask_t

@@ -84,6 +84,7 @@ include = [
     "packages/core/src",
     "packages/segmentation/src",
     "packages/instance/src",
+    "tools/contraillife/src",
     "tools/opencontrails/src",
 ]
 pythonVersion = "3.11"
@@ -96,6 +97,7 @@ testpaths = [
     "packages/segmentation/tests",
     "packages/instance/tests",
     "tools/opencontrails/tests",
+    "tools/contraillife/tests",
 ]
 # importlib mode: several packages have a tests/test_config.py.
 addopts = "-ra --import-mode=importlib"

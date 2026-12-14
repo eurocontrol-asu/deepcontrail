@@ -13,11 +13,15 @@ pip install deepcontrail-core
 ## The DeepContrail dataset format (version 1)
 
 The library reads this layout and nothing else. Any producer can write it; for OpenContrails
-the [converter](https://github.com/eurocontrol-asu/deepcontrail/tree/main/tools/opencontrails) does.
+and ContrailLife the converters
+([`tools/opencontrails`](https://github.com/eurocontrol-asu/deepcontrail/tree/main/tools/opencontrails),
+[`tools/contraillife`](https://github.com/eurocontrol-asu/deepcontrail/tree/main/tools/contraillife))
+do.
 
 ```
 <root>/
 ├── metadata/dataset_info.json               required: source, record counts, labels, pixel shift
+├── metadata/neighbours.json                 optional: previous/next frame of each scene (temporal)
 ├── spectral_bands/bands.json                required: what each channel of the arrays holds
 ├── spectral_bands/{train,test}/<id>.npy     required: (H, W, C) float32, e.g. brightness temperatures (K)
 ├── semantic_masks/{train,test}/<id>.png     binary consensus mask: 0 background, 255 contrail (1 accepted)
@@ -31,13 +35,35 @@ the [converter](https://github.com/eurocontrol-asu/deepcontrail/tree/main/tools/
 
 - **Splits.** `test/` is a holdout. The validation set is drawn from `train/` at load time:
   the sorted ids are shuffled with the seed and the first `val_fraction` go to validation (or
-  k-fold with `fold` / `num_folds`). Training runs record the exact lists and their fingerprints.
+  k-fold with `fold` / `num_folds`). `val_ids: <file>` fixes the validation scenes instead (one id
+  per line, relative to the root) — a whole-day list, so a frame-level split cannot leak
+  near-duplicates; `deepcontrail-validate` checks the file lists only labelled train scenes (so
+  `splits_val.txt`, a subset of `train/`, is valid). Training runs record the exact lists and their
+  fingerprints.
 - **Ids** are unique across splits and used as written: any file name is a valid id.
 - **Context frames** (unlabelled neighbouring time steps of a scene) exist only in a dataset
   that declares `"temporal": true` in `dataset_info.json`. There, `<id>_b<k>.npy` /
   `<id>_a<k>.npy` (k steps before / after scene `<id>`, which must exist) are context frames
   and need no labels. In any other dataset every file is a scene, so an id such as `tile_a1`
   is an ordinary scene.
+- **Temporal neighbours** are an alternative, link-based way to expose context, for datasets
+  whose scenes *are* the frames of a sequence (e.g. MTG sequences, 10 minutes apart). The
+  optional `metadata/neighbours.json` maps each scene to its previous and next frame in time:
+
+  ```json
+  {
+    "MTG_..._f0": {"prev": null, "next": "MTG_..._f1"},
+    "MTG_..._f1": {"prev": "MTG_..._f0", "next": "MTG_..._f2"}
+  }
+  ```
+
+  Links run only between scenes of the same sequence (which never spans two splits). A scene
+  without an entry has no neighbours; `read_neighbours(root)` returns `None` when the file is
+  absent. With `neighbour_frames: k` a data config stacks the composites of the `2k+1` frames a
+  scene links to (`[t-k, …, t, …, t+k]`, the nearest frame repeated at a sequence end) into
+  `3*(2k+1)` channels; `context_ids(stem, neighbours, k)` returns that ordered list.
+  `deepcontrail-validate` checks the links: every id exists, stays in its split, and the links are
+  symmetric.
 - **Labels** are only required for the task at hand: `semantic` for segmentation, `instance`
   for instance segmentation. Every label kind declared in `dataset_info.json` must cover every
   labelled scene, at the size of its spectral array.
@@ -66,6 +92,9 @@ directory this way.
 optional `sensor_band`, `wavelength_um`, `name` and `derived_from` (`[a, b]` for a channel
 stored as `a - b`) describe the band for people; the library never interprets them. Another
 sensor declares its own keys (for example `ir_105`, `ir_123` for MTG FCI).
+
+An optional `"nodata": "nan"` declares that NaN marks pixels without data (for example outside a
+satellite's view); otherwise every value must be finite.
 
 ### `metadata/dataset_info.json`
 
@@ -126,6 +155,9 @@ data:
 
 `false_color_from_spectral(bands, recipe, manifest)` builds it; a band key the dataset does not
 declare is an error listing the available keys.
+
+`nan_fill` (for example `0.0`) sets the composite where a band is NaN; without it NaN stays NaN
+and is rejected when training or predicting.
 
 ## Validation
 
