@@ -6,6 +6,8 @@ All notable changes to DeepContrail are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
 Temporal and track-memory segmentation models, for satellites that image the same area every few
 minutes, such as MTG-I1 FCI, and the tools to train and evaluate them on whole frames.
 
@@ -191,7 +193,8 @@ instance segmentation.
   revision `v0.1.0`: Unet++ with a CAFormer-B36 encoder, test Dice 0.6974 with test-time
   augmentation, plus the instance step tuned for it.
 
-[Unreleased]: https://github.com/eurocontrol-asu/deepcontrail/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/eurocontrol-asu/deepcontrail/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/eurocontrol-asu/deepcontrail/releases/tag/v0.4.0
 [0.3.1]: https://github.com/eurocontrol-asu/deepcontrail/releases/tag/v0.3.1
 [0.3.0]: https://github.com/eurocontrol-asu/deepcontrail/releases/tag/v0.3.0
 [0.2.0]: https://github.com/eurocontrol-asu/deepcontrail/releases/tag/v0.2.0
