@@ -6,6 +6,12 @@ All notable changes to DeepContrail are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The MTG-I1 FCI quickstart says the model runs on the CPU unless `load_pretrained` gets
+  `device="cuda"`, and gives the time per frame on a GPU and on a CPU, with and without
+  test-time augmentation.
+
 ## [0.4.0] - 2026-12-15
 
 Temporal and track-memory segmentation models, for satellites that image the same area every few

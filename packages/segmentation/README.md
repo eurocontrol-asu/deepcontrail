@@ -119,6 +119,11 @@ frames = [...]  # the (H, W, 3) false-colour composites of one sequence, in time
 maps = list(predict_sequence(model, frames))  # one (H, W) map per frame, fed the previous one
 ```
 
+The model runs on the CPU unless you pass `device="cuda"` to `load_pretrained`. With test-time
+augmentation (the default), a 1024 px frame takes about 4 s on a recent GPU (about 4 GB of GPU
+memory) and about 5 minutes on 8 CPU threads; `predict_sequence(model, frames, tta=False)` is 8
+times faster, for a test Dice of 0.6525 instead of 0.6576.
+
 `scripts/export_predictions.py` does exactly this for a dataset split. What we measured on the
 MTG validation days, on the published model (change in Dice at threshold 0.45):
 
