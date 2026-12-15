@@ -72,7 +72,9 @@ def test_instance_results_match_the_golden_fixture():
     assert set(actual) == set(expected.files)
     for key, value in actual.items():
         if key.endswith(("_scores", "_features")):
-            np.testing.assert_allclose(value, expected[key], rtol=0, atol=1e-12, err_msg=key)
+            # Floats differ in the last digits between numpy/scipy versions (4e-8 with the lowest
+            # allowed numpy 1.24 and scipy 1.10); any change to the algorithm moves them far more.
+            np.testing.assert_allclose(value, expected[key], rtol=1e-6, atol=1e-12, err_msg=key)
         else:
             np.testing.assert_array_equal(value, expected[key], err_msg=key)
 
