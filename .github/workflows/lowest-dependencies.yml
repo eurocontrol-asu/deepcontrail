@@ -1,0 +1,67 @@
+name: Lowest dependencies
+
+# CI tests the versions locked in uv.lock, and "Newest dependencies" the newest ones; a user may
+# have the oldest versions the package bounds allow. Install each package's wheel with its direct
+# dependencies at their lower bounds, on the oldest supported Python, and run its tests. A failure
+# here means: fix the code, or raise the bound in the package's pyproject.toml.
+#
+# `uv pip install --resolution lowest-direct <wheel>` would lower only the wheel itself, not its
+# dependencies, so the bounds are resolved from pyproject.toml with `uv pip compile` (where they
+# are the direct requirements) and installed as pins. The code-free `deepcontrail` package is left
+# out: its only dependencies are the other packages.
+
+on:
+  pull_request:
+    paths:
+      - "**/pyproject.toml"
+      - ".github/workflows/lowest-dependencies.yml"
+  schedule:
+    - cron: "41 5 * * 1"  # Mondays 05:41 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lowest:
+    name: ${{ matrix.package }} (py3.11, lowest)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [core, segmentation, instance, contraillife, opencontrails]
+        include:
+          - package: core
+            path: packages/core
+          - package: segmentation
+            path: packages/segmentation
+          - package: instance
+            path: packages/instance
+            test-deps: "optuna>=4"
+          - package: contraillife
+            path: tools/contraillife
+          - package: opencontrails
+            path: tools/opencontrails
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.7"
+      - run: uv python install 3.11
+      - run: uv build --all-packages --wheel --out-dir dist
+      # --no-config: the root pyproject.toml pins torchmetrics and lightning-utilities for our own
+      # training runs (constraint-dependencies), and uv pip would apply those pins here too.
+      # --all-extras: the extras' bounds are tested too (segmentation[mlflow], instance[map,scores]).
+      - run: |
+          uv pip compile --no-config --python-version 3.11 --resolution lowest-direct --all-extras \
+            ${{ matrix.path }}/pyproject.toml -o lowest.txt
+          grep -v '^deepcontrail' lowest.txt > pins.txt
+      - run: |
+          uv venv --no-config --python 3.11 .lowest
+          uv pip install --no-config --python .lowest -r pins.txt
+          uv pip install --no-config --python .lowest --no-deps \
+            dist/deepcontrail_core-*.whl \
+            $(ls dist/deepcontrail_${{ matrix.package }}-*.whl | grep -v deepcontrail_core || true)
+          uv pip install --no-config --python .lowest "pytest>=8.3" ${{ matrix.test-deps }}
+          uv pip list --python .lowest
+      - run: .lowest/bin/python -m pytest ${{ matrix.path }}/tests

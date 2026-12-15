@@ -11,6 +11,11 @@ All notable changes to DeepContrail are listed here. The format follows
 - The MTG-I1 FCI quickstart says the model runs on the CPU unless `load_pretrained` gets
   `device="cuda"`, and gives the time per frame on a GPU and on a CPU, with and without
   test-time augmentation.
+- The lowest supported versions are now tested: a new workflow installs each package with its
+  dependencies at their lower bounds on Python 3.11 and runs its tests. Three bounds were too low
+  and are raised: `pydantic>=2.1` (2.0 rejects the configs' field defaults), `pytorch-lightning>=2.4`
+  (earlier versions import `pkg_resources`, missing without setuptools) and, for the `map` extra of
+  `deepcontrail-instance`, `pycocotools>=2.0.7` (the first with wheels for Python 3.11).
 
 ## [0.4.0] - 2026-12-15
 
