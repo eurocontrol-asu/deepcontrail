@@ -197,6 +197,11 @@ for frame_id, probabilities in zip(ids, predict_sequence(model, composites)):
     mask = probabilities > model.config.threshold  # (1024, 1024)
 ```
 
+The model runs on the CPU unless you pass `device="cuda"` to `load_pretrained`. With test-time
+augmentation (the default), a 1024 px frame takes about 4 s on a recent GPU (about 4 GB of GPU
+memory) and about 5 minutes on 8 CPU threads; `predict_sequence(model, composites, tta=False)` is 8
+times faster, for a test Dice of 0.6525 instead of 0.6576.
+
 Give the frames of one sequence in time order, 10 minutes apart: the prediction for frame t waits
 for frame t + 10 min. A 20-minute cadence costs about 0.008 Dice and 10% of missing frames about
 0.002 (validation); after a gap of more than 60–90 minutes, start a new sequence. The
